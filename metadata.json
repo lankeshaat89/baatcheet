@@ -1,0 +1,6 @@
+{
+  "name": "BaatCheet",
+  "description": "Free end-to-end encrypted messaging app with Google Sign-In, dark mode, unlimited groups, Status updates, locked notification tone, and voice/video calling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

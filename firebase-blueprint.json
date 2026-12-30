@@ -1,0 +1,232 @@
+{
+  "entities": {
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "PII-free discoverable profile for chat directory and E2EE key exchange.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID matching document ID" },
+        "username": { "type": "string", "description": "Unique lowercase @username reservation key (3-24 chars, a-z0-9_)" },
+        "displayName": { "type": "string", "description": "Display name shown in chats and directory" },
+        "displayNameLower": { "type": "string", "description": "Lowercase display name for search" },
+        "about": { "type": "string", "description": "Short bio/about line like WhatsApp" },
+        "photoUrl": { "type": "string", "description": "Optional profile avatar URL" },
+        "publicKey": { "type": "string", "description": "Base64 X.509 EC P-256 public key for E2EE" },
+        "online": { "type": "boolean", "description": "Live presence flag" },
+        "lastSeen": { "type": "string", "format": "date-time", "description": "Server timestamp of last activity" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last update" }
+      },
+      "required": ["uid", "displayName", "displayNameLower", "about", "publicKey", "online", "lastSeen", "updatedAt"]
+    },
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Atomic unique username registry mapping lowercase handle to owner UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "displayName": { "type": "string", "description": "Cached display name" },
+        "photoUrl": { "type": "string", "description": "Optional cached avatar URL" },
+        "publicKey": { "type": "string", "description": "Owner EC P-256 public key" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when reserved" }
+      },
+      "required": ["uid", "displayName", "publicKey", "createdAt"]
+    },
+    "PrivateProfile": {
+      "title": "PrivateProfile",
+      "description": "Owner-only private account data including email and immutable locked notification tone.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Owner UID" },
+        "email": { "type": "string", "description": "Google account email (private PII)" },
+        "darkMode": { "type": "boolean", "description": "Dark mode enabled preference" },
+        "toneLocked": { "type": "boolean", "description": "Once true, locked tone fields become immutable forever" },
+        "lockedToneKey": { "type": "string", "description": "Stable identifier of the locked notification tone" },
+        "lockedToneTitle": { "type": "string", "description": "Display title of the locked notification tone" },
+        "lockedToneUri": { "type": "string", "description": "Android ringtone URI string for the locked tone" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["uid", "darkMode", "toneLocked", "createdAt", "updatedAt"]
+    },
+    "Chat": {
+      "title": "Chat",
+      "description": "Chat room metadata supporting unlimited members via members subcollection.",
+      "type": "object",
+      "properties": {
+        "chatType": { "type": "string", "enum": ["DIRECT", "GROUP"] },
+        "title": { "type": "string", "description": "Group name or empty for direct chats" },
+        "description": { "type": "string", "description": "Group description" },
+        "photoUrl": { "type": "string", "description": "Optional group photo URL" },
+        "createdBy": { "type": "string", "description": "Creator UID" },
+        "encryptedGroupKeyHint": { "type": "string", "description": "Optional group key version tag" },
+        "safetyNumber": { "type": "string", "description": "SHA-256 verification fingerprint" },
+        "memberCount": { "type": "integer", "description": "Current count of members in subcollection" },
+        "lastMessageAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest message" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of room creation" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of room update" }
+      },
+      "required": ["chatType", "title", "createdBy", "safetyNumber", "memberCount", "createdAt", "updatedAt"]
+    },
+    "ChatMember": {
+      "title": "ChatMember",
+      "description": "Scalable subcollection doc representing one member of a chat room (unlimited capacity).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Member UID matching document ID" },
+        "displayName": { "type": "string", "description": "Cached member display name" },
+        "photoUrl": { "type": "string", "description": "Cached avatar URL" },
+        "role": { "type": "string", "enum": ["ADMIN", "MEMBER"] },
+        "publicKey": { "type": "string", "description": "Member EC P-256 public key" },
+        "wrappedKey": { "type": "string", "description": "Optional group key wrapped for this member" },
+        "typing": { "type": "boolean", "description": "Typing indicator state" },
+        "joinedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when joined" }
+      },
+      "required": ["uid", "displayName", "role", "publicKey", "typing", "joinedAt"]
+    },
+    "ChatRef": {
+      "title": "ChatRef",
+      "description": "User-scoped inbox reference for O(1) chat list queries with encrypted preview.",
+      "type": "object",
+      "properties": {
+        "chatId": { "type": "string", "description": "Referenced chat document ID" },
+        "chatType": { "type": "string", "enum": ["DIRECT", "GROUP"] },
+        "title": { "type": "string", "description": "Display title (peer name or group name)" },
+        "peerUid": { "type": "string", "description": "Peer UID for direct chats" },
+        "peerPublicKey": { "type": "string", "description": "Peer public key for E2EE derivation" },
+        "photoUrl": { "type": "string", "description": "Display avatar URL" },
+        "lastMessageCipher": { "type": "string", "description": "AES-256-GCM Base64 ciphertext preview" },
+        "lastMessageIv": { "type": "string", "description": "AES-256-GCM Base64 IV" },
+        "lastMessageType": { "type": "string", "enum": ["TEXT", "IMAGE", "VOICE", "SYSTEM"] },
+        "lastMessageSenderId": { "type": "string", "description": "UID of last sender" },
+        "lastMessageSenderName": { "type": "string", "description": "Name of last sender" },
+        "lastMessageStatus": { "type": "string", "enum": ["SENT", "DELIVERED", "READ"] },
+        "lastMessageAt": { "type": "string", "format": "date-time", "description": "Timestamp of last message" },
+        "unreadCount": { "type": "integer", "description": "Unread message badge count" },
+        "pinned": { "type": "boolean", "description": "Pinned to top of chat list" },
+        "muted": { "type": "boolean", "description": "Notifications muted" },
+        "memberCount": { "type": "integer", "description": "Member count cached for display" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["chatId", "chatType", "title", "lastMessageType", "lastMessageStatus", "unreadCount", "pinned", "muted", "memberCount", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "End-to-end encrypted message document stored in chat messages subcollection.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "description": "Sender UID" },
+        "senderName": { "type": "string", "description": "Sender display name" },
+        "messageType": { "type": "string", "enum": ["TEXT", "IMAGE", "VOICE", "SYSTEM"] },
+        "ciphertext": { "type": "string", "description": "Base64 AES-256-GCM encrypted payload" },
+        "iv": { "type": "string", "description": "Base64 12-byte GCM initialization vector" },
+        "encryptionVersion": { "type": "string", "description": "Cipher identifier (AES-256-GCM)" },
+        "mediaCipher": { "type": "string", "description": "Optional encrypted Base64 JPEG thumbnail for photo messages" },
+        "mediaIv": { "type": "string", "description": "Optional Base64 IV for mediaCipher" },
+        "voiceDurationSec": { "type": "integer", "description": "Duration in seconds for voice notes" },
+        "replyToId": { "type": "string", "description": "Optional message ID being replied to" },
+        "replyToPreview": { "type": "string", "description": "Optional encrypted reply preview" },
+        "replyToPreviewIv": { "type": "string", "description": "Optional IV for reply preview" },
+        "status": { "type": "string", "enum": ["SENT", "DELIVERED", "READ"] },
+        "starred": { "type": "boolean", "description": "Starred by sender/members" },
+        "edited": { "type": "boolean", "description": "Edited marker" },
+        "deletedForAll": { "type": "boolean", "description": "Deleted tombstone flag" },
+        "viewOnce": { "type": "boolean", "description": "If true, message auto-deletes after recipient views it once" },
+        "viewedOnce": { "type": "boolean", "description": "True once recipient has opened and auto-deleted a view-once message" },
+        "reaction": { "type": "string", "description": "Compact reaction emoji" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on send" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["senderId", "senderName", "messageType", "ciphertext", "iv", "encryptionVersion", "status", "starred", "edited", "deletedForAll", "createdAt", "updatedAt"]
+    },
+    "StatusUpdate": {
+      "title": "StatusUpdate",
+      "description": "24-hour WhatsApp-style Status update (text or photo).",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "description": "Author UID" },
+        "authorName": { "type": "string", "description": "Author display name" },
+        "authorPhotoUrl": { "type": "string", "description": "Author avatar URL" },
+        "contentType": { "type": "string", "enum": ["TEXT", "IMAGE"] },
+        "text": { "type": "string", "description": "Status caption or text body" },
+        "bgColorHex": { "type": "string", "description": "Hex background color for text status" },
+        "imageData": { "type": "string", "description": "Optional compressed Base64 JPEG image" },
+        "viewerCount": { "type": "integer", "description": "Total views counter" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when posted" },
+        "expiresAt": { "type": "string", "format": "date-time", "description": "24-hour expiry timestamp" }
+      },
+      "required": ["authorUid", "authorName", "contentType", "text", "bgColorHex", "viewerCount", "createdAt", "expiresAt"]
+    },
+    "StatusViewer": {
+      "title": "StatusViewer",
+      "description": "Viewer receipt subcollection doc under a status update.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Viewer UID matching doc ID" },
+        "displayName": { "type": "string", "description": "Viewer display name" },
+        "viewedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when viewed" }
+      },
+      "required": ["uid", "displayName", "viewedAt"]
+    },
+    "CallLog": {
+      "title": "CallLog",
+      "description": "Voice or video call signaling and history document.",
+      "type": "object",
+      "properties": {
+        "callerUid": { "type": "string", "description": "Caller UID" },
+        "callerName": { "type": "string", "description": "Caller display name" },
+        "callerPhotoUrl": { "type": "string", "description": "Caller avatar URL" },
+        "chatId": { "type": "string", "description": "Associated chat ID" },
+        "chatTitle": { "type": "string", "description": "Target contact or group title" },
+        "callType": { "type": "string", "enum": ["VOICE", "VIDEO"] },
+        "status": { "type": "string", "enum": ["RINGING", "CONNECTED", "ENDED", "DECLINED", "MISSED"] },
+        "participantUids": { "type": "array", "description": "Bounded list (max 20) of call participant UIDs" },
+        "durationSeconds": { "type": "integer", "description": "Call duration in seconds" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when initiated" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on status change" }
+      },
+      "required": ["callerUid", "callerName", "chatId", "chatTitle", "callType", "status", "participantUids", "durationSeconds", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/publicProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "PII-free user profile accessed by exact UID (no directory listing/scraping)."
+    },
+    "/usernames/{username}": {
+      "schema": { "$ref": "#/entities/UsernameReservation" },
+      "description": "Strictly unique lowercase @username reservation map for O(1) contact discovery."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/PrivateProfile" },
+      "description": "Owner-only private profile containing email, theme, and immutable locked notification tone."
+    },
+    "/users/{userId}/chatRefs/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatRef" },
+      "description": "User-scoped inbox list referencing chats of any member size."
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/Chat" },
+      "description": "Chat room header metadata for direct and unlimited-member group chats."
+    },
+    "/chats/{chatId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/ChatMember" },
+      "description": "Scalable subcollection holding unlimited chat members."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "End-to-end encrypted chat messages."
+    },
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/StatusUpdate" },
+      "description": "24-hour text and photo Status updates."
+    },
+    "/statuses/{statusId}/viewers/{viewerUid}": {
+      "schema": { "$ref": "#/entities/StatusViewer" },
+      "description": "Per-user view receipts for status updates."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallLog" },
+      "description": "Real-time voice and video call signaling and call history."
+    }
+  }
+}
