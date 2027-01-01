@@ -71,6 +71,7 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
@@ -99,6 +100,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -132,6 +134,7 @@ import com.example.data.model.ChatRef
 import com.example.data.model.ChatRoom
 import com.example.data.model.DecryptedMessage
 import com.example.data.model.PublicProfile
+import com.example.data.model.StatusUpdate
 import com.example.data.model.UiState
 import com.example.ui.components.DeviceLocationHelper
 import com.example.ui.components.E2eeBannerPill
@@ -147,6 +150,7 @@ import com.example.ui.components.MAX_VOICE_DURATION_SEC
 import com.example.ui.components.MediaCaptionPreviewDialog
 import com.example.ui.components.MessageStatusTicks
 import com.example.ui.components.PendingMediaDraft
+import com.example.ui.components.ProfilePhotoPreview
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.VoiceNotePlayerBubble
 import com.example.ui.components.VoiceNoteRecorder
@@ -180,6 +184,7 @@ fun ChatRoomScreen(
     chatRef: ChatRef?,
     chatRoom: ChatRoom?,
     members: List<ChatMember>,
+    peerProfile: PublicProfile? = null,
     messagesState: UiState<List<DecryptedMessage>>,
     searchedUser: PublicProfile?,
     isSearchingUser: Boolean,
@@ -210,7 +215,13 @@ fun ChatRoomScreen(
     onRecordingChanged: (Boolean) -> Unit,
     onLocationLabelResolved: (String) -> Unit,
     onLoadMessageMedia: suspend (com.example.data.model.ChatMessage) -> ByteArray? = { null },
-    onStartCall: (callType: String, participantUids: List<String>) -> Unit
+    onStartCall: (callType: String, participantUids: List<String>) -> Unit,
+    onViewProfilePhoto: (ProfilePhotoPreview) -> Unit = {},
+    peerStatuses: List<StatusUpdate> = emptyList(),
+    onLoadStatusImage: suspend (StatusUpdate) -> ByteArray? = { null },
+    onMarkStatusViewed: (String) -> Unit = {},
+    onDeleteStatus: (String) -> Unit = {},
+    onFetchLatestProfile: (suspend (String) -> PublicProfile?)? = null
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -231,7 +242,18 @@ fun ChatRoomScreen(
     var showAttachSheet by remember { mutableStateOf(false) }
     var pendingMediaDraft by remember { mutableStateOf<PendingMediaDraft?>(null) }
     var mediaViewerTarget by remember { mutableStateOf<DecryptedMessage?>(null) }
+    var viewingStatusQueue by remember { mutableStateOf<List<StatusUpdate>>(emptyList()) }
+    var viewingStatusIndex by remember { mutableIntStateOf(0) }
     val resolvedMediaMap = remember(chatRef?.chatId) { mutableStateMapOf<String, ByteArray>() }
+    val loadingMediaIds = remember(chatRef?.chatId) { mutableStateMapOf<String, Boolean>() }
+    val failedMediaIds = remember(chatRef?.chatId) { mutableStateMapOf<String, Boolean>() }
+
+    fun openPeerStatuses() {
+        if (peerStatuses.isEmpty()) return
+        viewingStatusQueue = peerStatuses
+        viewingStatusIndex = 0
+        onMarkStatusViewed(peerStatuses.first().id)
+    }
 
     var isRecordingVoice by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableLongStateOf(0L) }
@@ -400,12 +422,23 @@ fun ChatRoomScreen(
         }
     }
 
-    val title = chatRef?.title ?: chatRoom?.title ?: "Encrypted Chat"
     val isGroup = (chatRef?.chatType ?: chatRoom?.chatType) == "GROUP"
+    val title = if (!isGroup && peerProfile != null && peerProfile.displayName.isNotBlank()) {
+        peerProfile.displayName
+    } else {
+        chatRef?.title ?: chatRoom?.title ?: "Encrypted Chat"
+    }
+    val headerPhotoUrl = if (!isGroup && peerProfile != null) {
+        peerProfile.photoUrl
+    } else {
+        chatRef?.photoUrl.orEmpty()
+    }
     val defaultSubtitle = if (isGroup) {
         "${members.size.coerceAtLeast((chatRoom?.memberCount ?: 1L).toInt())} members • E2EE"
     } else {
-        "End-to-end encrypted"
+        val handle = peerProfile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+        val online = if (peerProfile?.online == true) "Online" else null
+        listOfNotNull(online, handle).joinToString(" • ").ifBlank { "End-to-end encrypted" }
     }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -509,16 +542,18 @@ fun ChatRoomScreen(
         onTypingChanged(draft.isNotBlank())
     }
 
-    LaunchedEffect((messagesState as? UiState.Success)?.data?.size) {
+    var initialScrollDone by remember(chatRef?.chatId) { mutableStateOf(false) }
+    LaunchedEffect((messagesState as? UiState.Success)?.data?.size, chatRef?.chatId) {
         val count = (messagesState as? UiState.Success)?.data?.size ?: 0
         if (count > 0) {
-            listState.animateScrollToItem(count - 1)
+            if (!initialScrollDone) {
+                listState.scrollToItem(count - 1)
+                initialScrollDone = true
+            } else {
+                listState.animateScrollToItem(count - 1)
+            }
         }
     }
-
-    val previewPainter = if (LocalInspectionMode.current) {
-        painterResource(R.drawable.img_chat_wallpaper_1798635266006)
-    } else null
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -540,12 +575,39 @@ fun ChatRoomScreen(
                             .testTag("chat_header_info"),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        UserAvatar(
-                            name = title,
-                            photoUrl = chatRef?.photoUrl.orEmpty(),
-                            size = 40.dp,
-                            isGroup = isGroup
-                        )
+                        val hasPeerStatus = !isGroup && peerStatuses.isNotEmpty()
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(
+                                    onClickLabel = if (hasPeerStatus) "View status" else "View profile photo"
+                                ) {
+                                    if (hasPeerStatus) {
+                                        openPeerStatuses()
+                                    } else {
+                                        onViewProfilePhoto(
+                                            ProfilePhotoPreview(
+                                                name = title,
+                                                photoUrl = headerPhotoUrl,
+                                                uid = if (!isGroup) chatRef?.peerUid.orEmpty() else "",
+                                                subtitle = if (isGroup) "${members.size} members" else peerLocation,
+                                                isGroup = isGroup
+                                            )
+                                        )
+                                    }
+                                }
+                                .testTag("chat_header_avatar")
+                        ) {
+                            UserAvatar(
+                                name = title,
+                                photoUrl = headerPhotoUrl,
+                                size = 40.dp,
+                                isGroup = isGroup,
+                                statusRing = hasPeerStatus,
+                                statusRingBlue = hasPeerStatus,
+                                online = !isGroup && peerProfile?.online == true
+                            )
+                        }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -603,12 +665,10 @@ fun ChatRoomScreen(
                 .padding(innerPadding)
                 .imePadding()
         ) {
-            // WhatsApp-style dark doodle wallpaper
-            AsyncImage(
-                model = R.drawable.img_chat_wallpaper_1798635266006,
+            // WhatsApp-style dark doodle wallpaper (direct bundled drawable — no Coil overhead)
+            Image(
+                painter = painterResource(R.drawable.img_chat_wallpaper_1798635266006),
                 contentDescription = null,
-                placeholder = previewPainter,
-                error = previewPainter,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
@@ -649,7 +709,11 @@ fun ChatRoomScreen(
                                 }
                             }
 
-                            items(messagesState.data, key = { it.message.id }) { dec ->
+                            items(
+                                items = messagesState.data,
+                                key = { it.message.id },
+                                contentType = { it.message.messageType }
+                            ) { dec ->
                                 if (dec.message.messageType == "SYSTEM") {
                                     SystemMessagePill(text = dec.plainText)
                                 } else {
@@ -657,16 +721,24 @@ fun ChatRoomScreen(
                                     val effectiveDec = if (dec.mediaBytes == null && effectiveBytes != null) {
                                         dec.copy(mediaBytes = effectiveBytes)
                                     } else dec
+                                    val isMediaLoading = loadingMediaIds[dec.message.id] == true
+                                    val isMediaFailed = failedMediaIds[dec.message.id] == true
                                     LaunchedEffect(dec.message.id, dec.message.mediaChunkCount, dec.message.deletedForAll) {
                                         if (!dec.message.deletedForAll &&
                                             dec.mediaBytes == null &&
                                             dec.message.mediaChunkCount > 0L &&
-                                            !resolvedMediaMap.containsKey(dec.message.id)
+                                            !resolvedMediaMap.containsKey(dec.message.id) &&
+                                            loadingMediaIds[dec.message.id] != true
                                         ) {
+                                            loadingMediaIds[dec.message.id] = true
+                                            failedMediaIds[dec.message.id] = false
                                             val loaded = onLoadMessageMedia(dec.message)
                                             if (loaded != null && loaded.isNotEmpty()) {
                                                 resolvedMediaMap[dec.message.id] = loaded
+                                            } else {
+                                                failedMediaIds[dec.message.id] = true
                                             }
+                                            loadingMediaIds[dec.message.id] = false
                                         }
                                     }
                                     MessageBubble(
@@ -674,6 +746,8 @@ fun ChatRoomScreen(
                                         isMine = dec.message.senderId == currentUserId,
                                         showSenderName = isGroup && dec.message.senderId != currentUserId,
                                         isVoicePlaying = currentlyPlayingVoiceId == dec.message.id,
+                                        isMediaLoading = isMediaLoading,
+                                        isMediaFailed = isMediaFailed,
                                         onVoicePlayRequest = { currentlyPlayingVoiceId = dec.message.id },
                                         onVoicePlaybackEnded = {
                                             if (currentlyPlayingVoiceId == dec.message.id) {
@@ -685,13 +759,18 @@ fun ChatRoomScreen(
                                             if (bytes != null && !dec.message.deletedForAll) {
                                                 currentlyPlayingVoiceId = null
                                                 mediaViewerTarget = effectiveDec
-                                            } else if (dec.message.mediaChunkCount > 0L && !dec.message.deletedForAll) {
+                                            } else if (dec.message.mediaChunkCount > 0L && !dec.message.deletedForAll && loadingMediaIds[dec.message.id] != true) {
                                                 scope.launch {
+                                                    loadingMediaIds[dec.message.id] = true
+                                                    failedMediaIds[dec.message.id] = false
                                                     val loaded = onLoadMessageMedia(dec.message)
                                                     if (loaded != null && loaded.isNotEmpty()) {
                                                         resolvedMediaMap[dec.message.id] = loaded
                                                         mediaViewerTarget = dec.copy(mediaBytes = loaded)
+                                                    } else {
+                                                        failedMediaIds[dec.message.id] = true
                                                     }
+                                                    loadingMediaIds[dec.message.id] = false
                                                 }
                                             }
                                         },
@@ -1207,19 +1286,60 @@ fun ChatRoomScreen(
                     .padding(bottom = 32.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    UserAvatar(
-                        name = title,
-                        photoUrl = chatRef?.photoUrl.orEmpty(),
-                        size = 56.dp,
-                        isGroup = isGroup
-                    )
+                    val hasInfoPeerStatus = !isGroup && peerStatuses.isNotEmpty()
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(
+                                onClickLabel = if (hasInfoPeerStatus) "View status" else "View profile photo"
+                            ) {
+                                if (hasInfoPeerStatus) {
+                                    openPeerStatuses()
+                                } else {
+                                    onViewProfilePhoto(
+                                        ProfilePhotoPreview(
+                                            name = title,
+                                            photoUrl = headerPhotoUrl,
+                                            uid = if (!isGroup) chatRef?.peerUid.orEmpty() else "",
+                                            subtitle = if (isGroup) "${members.size} members" else peerLocation,
+                                            isGroup = isGroup
+                                        )
+                                    )
+                                }
+                            }
+                            .testTag("chat_info_avatar")
+                    ) {
+                        UserAvatar(
+                            name = title,
+                            photoUrl = headerPhotoUrl,
+                            size = 56.dp,
+                            isGroup = isGroup,
+                            statusRing = hasInfoPeerStatus,
+                            statusRingBlue = hasInfoPeerStatus,
+                            online = !isGroup && peerProfile?.online == true
+                        )
+                    }
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(title, style = MaterialTheme.typography.titleLarge)
+                        if (!isGroup && !peerProfile?.username.isNullOrBlank()) {
+                            Text(
+                                text = "@${peerProfile!!.username}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                         Text(
-                            text = if (isGroup) "${members.size} members • Unlimited capacity" else "Direct encrypted chat",
+                            text = if (isGroup) {
+                                "${members.size} members • Unlimited capacity"
+                            } else {
+                                peerProfile?.about?.takeIf { it.isNotBlank() } ?: "Direct encrypted chat"
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -1348,7 +1468,22 @@ fun ChatRoomScreen(
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        UserAvatar(name = member.displayName, photoUrl = member.photoUrl, size = 38.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable {
+                                    onViewProfilePhoto(
+                                        ProfilePhotoPreview(
+                                            name = member.displayName,
+                                            photoUrl = member.photoUrl,
+                                            uid = member.uid,
+                                            subtitle = member.locationLabel
+                                        )
+                                    )
+                                }
+                        ) {
+                            UserAvatar(name = member.displayName, photoUrl = member.photoUrl, size = 38.dp)
+                        }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(member.displayName, style = MaterialTheme.typography.bodyMedium)
@@ -1534,8 +1669,15 @@ fun ChatRoomScreen(
 
     // One-time View-Once Viewer Dialog — auto-deletes from Firestore on close
     viewOnceViewerTarget?.let { target ->
-        val mediaBitmap = remember(target.mediaBytes) {
-            target.mediaBytes?.let { bytes -> decodeFullQualityBitmapSafe(bytes)?.asImageBitmap() }
+        val mediaBitmap by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+            initialValue = null,
+            key1 = target.message.id,
+            key2 = target.mediaBytes
+        ) {
+            val bytes = target.mediaBytes ?: return@produceState
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                decodeFullQualityBitmapSafe(bytes)?.asImageBitmap()
+            }
         }
         val dismissAndDelete: () -> Unit = {
             val id = target.message.id
@@ -1587,8 +1729,9 @@ fun ChatRoomScreen(
                                 .clip(RoundedCornerShape(12.dp))
                         )
                     } else if (mediaBitmap != null) {
+                        val viewOnceBmp = mediaBitmap!!
                         Image(
-                            bitmap = mediaBitmap,
+                            bitmap = viewOnceBmp,
                             contentDescription = "View once photo",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -1703,6 +1846,44 @@ fun ChatRoomScreen(
             mediaViewerTarget = null
         }
     }
+
+    // Status Viewer launched by tapping a peer's blue-ringed DP
+    val currentViewingStatus = viewingStatusQueue.getOrNull(viewingStatusIndex)
+    if (currentViewingStatus != null) {
+        StatusViewerDialog(
+            status = currentViewingStatus,
+            isMine = currentViewingStatus.authorUid == currentUserId,
+            paused = false,
+            onLoadStatusImage = onLoadStatusImage,
+            onOpenViewers = {},
+            onDismiss = {
+                viewingStatusQueue = emptyList()
+                viewingStatusIndex = 0
+            },
+            onDelete = {
+                onDeleteStatus(currentViewingStatus.id)
+                val updated = viewingStatusQueue.filterNot { it.id == currentViewingStatus.id }
+                if (updated.isEmpty()) {
+                    viewingStatusQueue = emptyList()
+                    viewingStatusIndex = 0
+                } else {
+                    viewingStatusQueue = updated
+                    viewingStatusIndex = viewingStatusIndex.coerceAtMost(updated.lastIndex)
+                }
+            },
+            onFetchLatestProfile = onFetchLatestProfile,
+            onFinished = {
+                val nextIndex = viewingStatusIndex + 1
+                if (nextIndex < viewingStatusQueue.size) {
+                    viewingStatusIndex = nextIndex
+                    onMarkStatusViewed(viewingStatusQueue[nextIndex].id)
+                } else {
+                    viewingStatusQueue = emptyList()
+                    viewingStatusIndex = 0
+                }
+            }
+        )
+    }
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
@@ -1750,6 +1931,8 @@ private fun SystemMessagePill(text: String) {
     }
 }
 
+private val MessageBubbleImageCache = android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(30)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
@@ -1757,6 +1940,8 @@ private fun MessageBubble(
     isMine: Boolean,
     showSenderName: Boolean,
     isVoicePlaying: Boolean,
+    isMediaLoading: Boolean = false,
+    isMediaFailed: Boolean = false,
     onVoicePlayRequest: () -> Unit,
     onVoicePlaybackEnded: () -> Unit,
     onOpenMedia: () -> Unit,
@@ -1778,10 +1963,26 @@ private fun MessageBubble(
         RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
     }
 
-    val mediaBitmap = remember(msg.messageType, decrypted.mediaBytes) {
-        if (msg.messageType == "IMAGE") {
-            decrypted.mediaBytes?.let { bytes -> decodePreviewBitmapSafe(bytes, maxDim = 960)?.asImageBitmap() }
-        } else null
+    val imageCacheKey = if (msg.messageType == "IMAGE" && decrypted.mediaBytes != null) {
+        "${msg.id}_${decrypted.mediaBytes.size}"
+    } else ""
+    val mediaBitmap by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = if (imageCacheKey.isNotEmpty()) MessageBubbleImageCache.get(imageCacheKey) else null,
+        key1 = imageCacheKey
+    ) {
+        if (imageCacheKey.isEmpty()) {
+            value = null
+            return@produceState
+        }
+        MessageBubbleImageCache.get(imageCacheKey)?.let {
+            value = it
+            return@produceState
+        }
+        val bytes = decrypted.mediaBytes ?: return@produceState
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            decodePreviewBitmapSafe(bytes, maxDim = 960)?.asImageBitmap()
+                ?.also { MessageBubbleImageCache.put(imageCacheKey, it) }
+        }
     }
 
     Column(
@@ -1931,60 +2132,52 @@ private fun MessageBubble(
                                     videoBytes = decrypted.mediaBytes,
                                     durationSec = msg.voiceDurationSec,
                                     onClick = onOpenMedia,
+                                    isLoading = decrypted.mediaBytes == null && msg.mediaChunkCount > 0L && (isMediaLoading || !isMediaFailed),
+                                    isFailed = decrypted.mediaBytes == null && msg.mediaChunkCount > 0L && isMediaFailed,
                                     modifier = Modifier
                                         .widthIn(min = 210.dp, max = 268.dp)
                                         .padding(bottom = 4.dp)
                                 )
-                                if (decrypted.mediaBytes == null && msg.mediaChunkCount > 0L) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .align(Alignment.TopEnd)
-                                            .padding(8.dp)
-                                    )
-                                } else if (msg.mediaByteSize > 0L) {
-                                    Surface(
-                                        color = Color.Black.copy(alpha = 0.62f),
-                                        shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(8.dp)
-                                    ) {
-                                        Text(
-                                            text = "HD • ${formatByteSize(msg.mediaByteSize)}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
                             }
                         } else if (msg.messageType == "IMAGE" && !msg.deletedForAll && decrypted.mediaBytes == null && msg.mediaChunkCount > 0L) {
                             Box(
                                 modifier = Modifier
                                     .widthIn(min = 210.dp, max = 268.dp)
-                                    .height(170.dp)
+                                    .height(180.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF102027)),
+                                    .background(Color(0xFF102027))
+                                    .clickable(onClick = onOpenMedia),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = if (msg.mediaByteSize > 0L) "Loading original (${formatByteSize(msg.mediaByteSize)})" else "Loading original photo...",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White.copy(alpha = 0.85f)
-                                    )
+                                Surface(
+                                    color = Color.Black.copy(alpha = 0.55f),
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(56.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        if (isMediaFailed) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Refresh,
+                                                contentDescription = "Retry photo download",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(28.dp)
+                                            )
+                                        } else {
+                                            CircularProgressIndicator(
+                                                color = Color.White,
+                                                strokeWidth = 3.dp,
+                                                modifier = Modifier.size(30.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         } else if (mediaBitmap != null) {
+                            val bubbleBmp = mediaBitmap!!
                             Box(modifier = Modifier.padding(bottom = 4.dp)) {
                                 Image(
-                                    bitmap = mediaBitmap,
-                                    contentDescription = "Original quality encrypted photo",
+                                    bitmap = bubbleBmp,
+                                    contentDescription = "Encrypted photo",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1993,23 +2186,6 @@ private fun MessageBubble(
                                         .clickable(onClick = onOpenMedia)
                                         .testTag("photo_bubble_${msg.id}")
                                 )
-                                val sizeToShow = msg.mediaByteSize.takeIf { it > 0L } ?: decrypted.mediaBytes?.size?.toLong() ?: 0L
-                                if (sizeToShow > 0L) {
-                                    Surface(
-                                        color = Color.Black.copy(alpha = 0.62f),
-                                        shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(6.dp)
-                                    ) {
-                                        Text(
-                                            text = "Original • ${formatByteSize(sizeToShow)}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
                             }
                         }
 

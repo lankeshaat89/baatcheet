@@ -31,9 +31,11 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LooksOne
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -319,23 +321,35 @@ fun extractVideoThumbnailBytes(
 /**
  * Compact thumbnail card rendered inside VIDEO message bubbles.
  */
+private val VideoThumbBitmapCache = android.util.LruCache<String, Bitmap>(24)
+
 @Composable
 fun EncryptedVideoBubbleThumbnail(
     messageId: String,
     videoBytes: ByteArray?,
     durationSec: Long,
     onClick: () -> Unit,
+    isLoading: Boolean = false,
+    isFailed: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var thumbBitmap by remember(messageId, videoBytes) { mutableStateOf<Bitmap?>(null) }
+    val cacheKey = remember(messageId) { "vthumb_$messageId" }
+    var thumbBitmap by remember(messageId, videoBytes) {
+        mutableStateOf<Bitmap?>(VideoThumbBitmapCache.get(cacheKey))
+    }
 
     LaunchedEffect(messageId, videoBytes) {
+        if (thumbBitmap != null) return@LaunchedEffect
         if (videoBytes != null && videoBytes.isNotEmpty()) {
-            val bytes = withContext(Dispatchers.IO) {
-                extractVideoThumbnailBytes(context, videoBytes = videoBytes, maxDimension = 420)
+            val decoded = withContext(Dispatchers.IO) {
+                val bytes = extractVideoThumbnailBytes(context, videoBytes = videoBytes, maxDimension = 420)
+                bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
             }
-            thumbBitmap = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            if (decoded != null) {
+                VideoThumbBitmapCache.put(cacheKey, decoded)
+            }
+            thumbBitmap = decoded
         }
     }
 
@@ -368,21 +382,40 @@ fun EncryptedVideoBubbleThumbnail(
                 .background(Color.Black.copy(alpha = 0.28f))
         )
 
-        // Centered Play button
+        // Centered Play / Loading spinner / Retry button
         Surface(
-            color = Color.Black.copy(alpha = 0.62f),
+            color = Color.Black.copy(alpha = 0.65f),
             shape = CircleShape,
             modifier = Modifier
-                .size(54.dp)
+                .size(56.dp)
                 .align(Alignment.Center)
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Filled.PlayArrow,
-                    contentDescription = "Play encrypted video",
-                    tint = Color.White,
-                    modifier = Modifier.size(32.dp)
-                )
+                when {
+                    isLoading -> {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 3.dp,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                    isFailed -> {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "Retry video download",
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                    else -> {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "Play encrypted video",
+                            tint = Color.White,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                }
             }
         }
 
@@ -433,8 +466,13 @@ fun EncryptedPhotoViewerDialog(
     senderName: String,
     onDismiss: () -> Unit
 ) {
-    val bitmap = remember(photoBytes) {
-        decodeFullQualityBitmapSafe(photoBytes)?.asImageBitmap()
+    val bitmap by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = photoBytes
+    ) {
+        value = withContext(Dispatchers.Default) {
+            decodeFullQualityBitmapSafe(photoBytes)?.asImageBitmap()
+        }
     }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -449,9 +487,10 @@ fun EncryptedPhotoViewerDialog(
                 .background(Color.Black)
                 .testTag("photo_viewer_dialog")
         ) {
-            if (bitmap != null) {
+            val viewerBmp = bitmap
+            if (viewerBmp != null) {
                 Image(
-                    bitmap = bitmap,
+                    bitmap = viewerBmp,
                     contentDescription = "Encrypted photo",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -796,9 +835,15 @@ fun MediaCaptionPreviewDialog(
 ) {
     var caption by remember { mutableStateOf(initialCaption) }
     var viewOnce by remember { mutableStateOf(initialViewOnce) }
-    val previewBitmap = remember(draft) {
+    val previewBitmap by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = draft
+    ) {
         val raw = if (draft.messageType == "IMAGE") draft.bytes else draft.thumbnailBytes
-        raw?.let { bytes -> decodePreviewBitmapSafe(bytes, maxDim = 960)?.asImageBitmap() }
+        if (raw == null) return@produceState
+        value = withContext(Dispatchers.Default) {
+            decodePreviewBitmapSafe(raw, maxDim = 960)?.asImageBitmap()
+        }
     }
 
     Dialog(
@@ -853,9 +898,10 @@ fun MediaCaptionPreviewDialog(
                         .background(Color(0xFF102027)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (previewBitmap != null) {
+                    val draftBmp = previewBitmap
+                    if (draftBmp != null) {
                         Image(
-                            bitmap = previewBitmap,
+                            bitmap = draftBmp,
                             contentDescription = "Media preview",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()

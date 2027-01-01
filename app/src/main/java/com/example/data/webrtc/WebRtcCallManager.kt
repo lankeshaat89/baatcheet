@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -55,8 +56,8 @@ enum class VideoQualityMode(
         width = 640,
         height = 480,
         fps = 24,
-        minBitrateBps = 200_000,
-        maxBitrateBps = 900_000,
+        minBitrateBps = 80_000,
+        maxBitrateBps = 800_000,
         degradation = RtpParameters.DegradationPreference.BALANCED
     ),
     HD_720P(
@@ -65,9 +66,9 @@ enum class VideoQualityMode(
         width = 1280,
         height = 720,
         fps = 30,
-        minBitrateBps = 600_000,
-        maxBitrateBps = 2_500_000,
-        degradation = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+        minBitrateBps = 120_000,
+        maxBitrateBps = 1_500_000,
+        degradation = RtpParameters.DegradationPreference.BALANCED
     ),
     FULL_HD_1080P(
         key = "FULL_HD_1080P",
@@ -75,9 +76,9 @@ enum class VideoQualityMode(
         width = 1920,
         height = 1080,
         fps = 30,
-        minBitrateBps = 1_200_000,
-        maxBitrateBps = 4_200_000,
-        degradation = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+        minBitrateBps = 250_000,
+        maxBitrateBps = 2_800_000,
+        degradation = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
     );
 
     companion object {
@@ -128,7 +129,34 @@ class WebRtcCallManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val statsExecutor = Executors.newSingleThreadScheduledExecutor()
 
-    val eglBase: EglBase = EglBase.create()
+    @Volatile
+    private var _eglBase: EglBase? = null
+    private val eglLock = Any()
+
+    private fun ensureEglBase(): EglBase? {
+        if (disposed) return null
+        _eglBase?.let { return it }
+        synchronized(eglLock) {
+            if (disposed) return null
+            _eglBase?.let { return it }
+            return try {
+                EglBase.create().also { _eglBase = it }
+            } catch (e: Exception) {
+                Log.w(TAG, "EglBase.create() failed, trying fallback", e)
+                try {
+                    EglBase.createEgl14(EglBase.CONFIG_PLAIN).also { _eglBase = it }
+                } catch (e2: Exception) {
+                    Log.e(TAG, "Fallback EglBase creation failed", e2)
+                    null
+                }
+            }
+        }
+    }
+
+    fun getEglBaseContextOrNull(): EglBase.Context? {
+        if (!isVideoCall || disposed) return null
+        return ensureEglBase()?.eglBaseContext
+    }
 
     private val _connectionState = MutableStateFlow(CallConnectionState.INITIALIZING)
     val connectionState: StateFlow<CallConnectionState> = _connectionState.asStateFlow()
@@ -173,19 +201,23 @@ class WebRtcCallManager(
     private var remoteVideoTrack: VideoTrack? = null
     private var localRenderer: SurfaceViewRenderer? = null
     private var remoteRenderer: SurfaceViewRenderer? = null
+    private val activeRenderers = mutableSetOf<SurfaceViewRenderer>()
 
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
     private val processedSignalIds = mutableSetOf<String>()
     private var hasRemoteDescription = false
     private var offerSent = false
+    private var audioTrackAdded = false
     private var cameraStarted = false
     private var localVideoRequested = isVideoCall
     private var localAudioEnabled = true
+    private var currentSpeakerOn = isVideoCall
     private var started = false
     @Volatile
     private var disposed = false
 
     private var lastReconnectAttemptAtMs = 0L
+    private var disconnectGracePending = false
     private var statsTaskStarted = false
 
     // Audio routing restoration
@@ -198,17 +230,39 @@ class WebRtcCallManager(
     private val iceServers: List<PeerConnection.IceServer> = listOf(
         PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
         PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun4.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer()
+        PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
+        PeerConnection.IceServer.builder("stun:openrelay.metered.ca:80").createIceServer(),
+        PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
+            .setUsername("openrelayproject")
+            .setPassword("openrelayproject")
+            .createIceServer(),
+        PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443")
+            .setUsername("openrelayproject")
+            .setPassword("openrelayproject")
+            .createIceServer(),
+        PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443?transport=tcp")
+            .setUsername("openrelayproject")
+            .setPassword("openrelayproject")
+            .createIceServer(),
+        PeerConnection.IceServer.builder("turns:openrelay.metered.ca:443?transport=tcp")
+            .setUsername("openrelayproject")
+            .setPassword("openrelayproject")
+            .createIceServer()
     )
 
     fun start(hasMicPermission: Boolean, hasCameraPermission: Boolean, speakerOn: Boolean) {
         if (disposed) return
+        currentSpeakerOn = speakerOn
         if (started) {
+            var needsRenegotiation = false
+            if (hasMicPermission && !audioTrackAdded) {
+                if (addLocalAudioTrack()) needsRenegotiation = true
+            }
             if (isVideoCall && hasCameraPermission && !cameraStarted && localVideoRequested) {
                 startVideoCaptureIfReady(hasCameraPermission)
+            }
+            if (needsRenegotiation && offerSent && isCaller) {
+                createAndSendOffer(iceRestart = false)
             }
             return
         }
@@ -219,9 +273,18 @@ class WebRtcCallManager(
             ensureFactoryInitialized(context.applicationContext)
             configureAudioRouting(speakerOn)
 
+            val hwAec = JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported()
+            val hwNs = JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported()
+            val voiceAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+
             val adm = JavaAudioDeviceModule.builder(context.applicationContext)
-                .setUseHardwareAcousticEchoCanceler(true)
-                .setUseHardwareNoiseSuppressor(true)
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioAttributes(voiceAttrs)
+                .setUseHardwareAcousticEchoCanceler(hwAec)
+                .setUseHardwareNoiseSuppressor(hwNs)
                 .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
                     override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
                         Log.w(TAG, "AudioRecord init error: $errorMessage")
@@ -236,15 +299,30 @@ class WebRtcCallManager(
                         Log.w(TAG, "AudioRecord error: $errorMessage")
                     }
                 })
+                .setAudioTrackErrorCallback(object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+                    override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
+                        Log.w(TAG, "AudioTrack init error: $errorMessage")
+                    }
+                    override fun onWebRtcAudioTrackStartError(
+                        errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
+                        errorMessage: String?
+                    ) {
+                        Log.w(TAG, "AudioTrack start error ($errorCode): $errorMessage")
+                    }
+                    override fun onWebRtcAudioTrackError(errorMessage: String?) {
+                        Log.w(TAG, "AudioTrack error: $errorMessage")
+                    }
+                })
                 .createAudioDeviceModule()
             audioDeviceModule = adm
 
+            val eglContext = if (isVideoCall) ensureEglBase()?.eglBaseContext else null
             val encoderFactory = DefaultVideoEncoderFactory(
-                eglBase.eglBaseContext,
+                eglContext,
                 true,  // enableIntelVp8Encoder
                 true   // enableH264HighProfile for sharper HD encoding
             )
-            val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
+            val decoderFactory = DefaultVideoDecoderFactory(eglContext)
 
             val pcFactory = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(adm)
@@ -257,6 +335,7 @@ class WebRtcCallManager(
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
                 rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+                tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
                 continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
                 iceCandidatePoolSize = 4
             }
@@ -271,20 +350,7 @@ class WebRtcCallManager(
 
             // Always add crystal-clear voice audio track with AEC / NS / AGC
             if (hasMicPermission) {
-                val audioConstraints = MediaConstraints().apply {
-                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
-                }
-                val aSource = pcFactory.createAudioSource(audioConstraints)
-                audioSource = aSource
-                val aTrack = pcFactory.createAudioTrack("baatcheet_audio_0", aSource).apply {
-                    setEnabled(localAudioEnabled)
-                }
-                localAudioTrack = aTrack
-                pc.addTrack(aTrack, listOf("baatcheet_stream_0"))
+                addLocalAudioTrack()
             }
 
             // Add HD video track for video calls
@@ -317,8 +383,69 @@ class WebRtcCallManager(
         }
     }
 
+    private fun addLocalAudioTrack(): Boolean {
+        val pc = peerConnection ?: return false
+        val pcFactory = factory ?: return false
+        if (audioTrackAdded || disposed) return false
+        return try {
+            val audioConstraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
+            }
+            val aSource = pcFactory.createAudioSource(audioConstraints)
+            audioSource = aSource
+            val aTrack = pcFactory.createAudioTrack("baatcheet_audio_0", aSource).apply {
+                setEnabled(localAudioEnabled)
+            }
+            localAudioTrack = aTrack
+            pc.addTrack(aTrack, listOf("baatcheet_stream_0"))
+            audioTrackAdded = true
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "addLocalAudioTrack failed", e)
+            false
+        }
+    }
+
+    fun registerRenderer(renderer: SurfaceViewRenderer) {
+        if (disposed) return
+        activeRenderers.add(renderer)
+    }
+
+    fun releaseRenderer(renderer: SurfaceViewRenderer) {
+        val removed = activeRenderers.remove(renderer)
+        try {
+            if (localRenderer === renderer) {
+                localVideoTrack?.removeSink(renderer)
+                localRenderer = null
+            }
+        } catch (_: Exception) {}
+        try {
+            if (remoteRenderer === renderer) {
+                remoteVideoTrack?.removeSink(renderer)
+                remoteRenderer = null
+            }
+        } catch (_: Exception) {}
+        if (removed) {
+            try {
+                renderer.clearImage()
+            } catch (_: Exception) {}
+            try {
+                renderer.release()
+            } catch (_: Exception) {}
+        }
+    }
+
     fun attachLocalRenderer(renderer: SurfaceViewRenderer?) {
+        if (renderer != null && !disposed) {
+            activeRenderers.add(renderer)
+        }
         mainHandler.post {
+            if (disposed) return@post
+            if (renderer != null && !activeRenderers.contains(renderer)) return@post
             if (localRenderer === renderer) return@post
             try {
                 localRenderer?.let { old -> localVideoTrack?.removeSink(old) }
@@ -340,7 +467,12 @@ class WebRtcCallManager(
     }
 
     fun attachRemoteRenderer(renderer: SurfaceViewRenderer?) {
+        if (renderer != null && !disposed) {
+            activeRenderers.add(renderer)
+        }
         mainHandler.post {
+            if (disposed) return@post
+            if (renderer != null && !activeRenderers.contains(renderer)) return@post
             if (remoteRenderer === renderer) return@post
             try {
                 remoteRenderer?.let { old -> remoteVideoTrack?.removeSink(old) }
@@ -375,14 +507,24 @@ class WebRtcCallManager(
     }
 
     private fun attachRemoteTrackLocked() {
-        val renderer = remoteRenderer ?: return
-        val track = remoteVideoTrack ?: return
         if (disposed) return
+        if (remoteVideoTrack == null) {
+            val fallbackTrack = peerConnection?.transceivers
+                ?.firstOrNull { it.receiver?.track() is VideoTrack }
+                ?.receiver?.track() as? VideoTrack
+            if (fallbackTrack != null) {
+                remoteVideoTrack = fallbackTrack
+                fallbackTrack.setEnabled(true)
+            }
+        }
+        val track = remoteVideoTrack ?: return
+        // CRITICAL: Mark remote video available even before Compose mounts the remote SurfaceViewRenderer!
+        _hasRemoteVideo.value = true
+        val renderer = remoteRenderer ?: return
         try {
             renderer.setMirror(false)
             track.removeSink(renderer)
             track.addSink(renderer)
-            _hasRemoteVideo.value = true
         } catch (e: Exception) {
             Log.w(TAG, "attachRemoteTrack error", e)
         }
@@ -399,7 +541,8 @@ class WebRtcCallManager(
                 return
             }
             videoCapturer = capturer
-            val helper = SurfaceTextureHelper.create("WebRtcCaptureThread", eglBase.eglBaseContext)
+            val eglCtx = ensureEglBase()?.eglBaseContext ?: return
+            val helper = SurfaceTextureHelper.create("WebRtcCaptureThread", eglCtx)
             surfaceTextureHelper = helper
             capturer.initialize(helper, context.applicationContext, vSource.capturerObserver)
             val q = _qualityMode.value
@@ -538,6 +681,7 @@ class WebRtcCallManager(
 
     fun setSpeakerOn(enabled: Boolean) {
         if (disposed) return
+        currentSpeakerOn = enabled
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 if (enabled) {
@@ -565,6 +709,7 @@ class WebRtcCallManager(
 
     private fun configureAudioRouting(speakerOn: Boolean) {
         try {
+            currentSpeakerOn = speakerOn
             previousAudioMode = audioManager.mode
             @Suppress("DEPRECATION")
             previousSpeakerOn = audioManager.isSpeakerphoneOn
@@ -577,7 +722,7 @@ class WebRtcCallManager(
                     .build()
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                     .setAudioAttributes(attrs)
-                    .setAcceptsDelayedFocusGain(false)
+                    .setAcceptsDelayedFocusGain(true)
                     .build()
                 audioFocusRequest = req
                 audioManager.requestAudioFocus(req)
@@ -590,8 +735,18 @@ class WebRtcCallManager(
                 )
             }
 
+            audioManager.isMicrophoneMute = false
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             setSpeakerOn(speakerOn)
+            // Re-apply after Android audio HAL settles into MODE_IN_COMMUNICATION
+            mainHandler.postDelayed({
+                if (!disposed) {
+                    try {
+                        audioManager.isMicrophoneMute = false
+                        setSpeakerOn(currentSpeakerOn)
+                    } catch (_: Exception) {}
+                }
+            }, 350L)
         } catch (e: Exception) {
             Log.w(TAG, "configureAudioRouting failed", e)
         }
@@ -637,26 +792,41 @@ class WebRtcCallManager(
 
         val ordered = signals
             .filter { it.senderUid != myUid && it.id.isNotBlank() && it.id !in processedSignalIds }
-            .sortedBy { it.createdAt?.toDate()?.time ?: 0L }
+            .sortedWith(
+                compareBy<CallSignal> { it.createdAt?.toDate()?.time ?: 0L }
+                    .thenBy { signalTypeOrder(it.signalType) }
+            )
 
         for (signal in ordered) {
             processedSignalIds.add(signal.id)
             when (signal.signalType) {
                 "OFFER" -> {
                     if (signal.sdp.isBlank()) continue
-                    val desc = SessionDescription(SessionDescription.Type.OFFER, preferQualityCodecs(signal.sdp))
-                    pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteOffer") {
-                        override fun onSetSuccess() {
-                            hasRemoteDescription = true
-                            drainPendingCandidates(pc)
-                            createAndSendAnswer(pc)
-                        }
-                    }, desc)
+                    // NEVER mutate incoming remote SDP — apply directly!
+                    val desc = SessionDescription(SessionDescription.Type.OFFER, signal.sdp)
+                    val applyOffer = {
+                        pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteOffer") {
+                            override fun onSetSuccess() {
+                                hasRemoteDescription = true
+                                drainPendingCandidates(pc)
+                                createAndSendAnswer(pc)
+                            }
+                        }, desc)
+                    }
+                    if (pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                        pc.setRemoteDescription(object : SimpleSdpObserver("rollbackOffer") {
+                            override fun onSetSuccess() { applyOffer() }
+                            override fun onSetFailure(error: String?) { applyOffer() }
+                        }, SessionDescription(SessionDescription.Type.ROLLBACK, ""))
+                    } else {
+                        applyOffer()
+                    }
                 }
 
                 "ANSWER" -> {
                     if (signal.sdp.isBlank()) continue
-                    val desc = SessionDescription(SessionDescription.Type.ANSWER, preferQualityCodecs(signal.sdp))
+                    // NEVER mutate incoming remote SDP — apply directly!
+                    val desc = SessionDescription(SessionDescription.Type.ANSWER, signal.sdp)
                     pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteAnswer") {
                         override fun onSetSuccess() {
                             hasRemoteDescription = true
@@ -669,7 +839,11 @@ class WebRtcCallManager(
                     if (signal.candidate.isBlank()) continue
                     val candidate = IceCandidate(signal.sdpMid, signal.sdpMLineIndex, signal.candidate)
                     if (hasRemoteDescription) {
-                        pc.addIceCandidate(candidate)
+                        try {
+                            pc.addIceCandidate(candidate)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "addIceCandidate ignored: ${e.message}")
+                        }
                     } else {
                         synchronized(pendingRemoteCandidates) {
                             pendingRemoteCandidates.add(candidate)
@@ -685,13 +859,25 @@ class WebRtcCallManager(
         }
     }
 
+    private fun signalTypeOrder(type: String): Int = when (type) {
+        "OFFER" -> 0
+        "ANSWER" -> 1
+        "ICE" -> 2
+        "MEDIA_STATE" -> 3
+        else -> 4
+    }
+
     private fun drainPendingCandidates(pc: PeerConnection) {
         val toAdd = synchronized(pendingRemoteCandidates) {
             val copy = pendingRemoteCandidates.toList()
             pendingRemoteCandidates.clear()
             copy
         }
-        toAdd.forEach { pc.addIceCandidate(it) }
+        toAdd.forEach {
+            try {
+                pc.addIceCandidate(it)
+            } catch (_: Exception) {}
+        }
     }
 
     private fun createAndSendOffer(iceRestart: Boolean) {
@@ -745,21 +931,46 @@ class WebRtcCallManager(
      */
     private fun preferQualityCodecs(sdp: String): String {
         val lines = sdp.split("\r\n").toMutableList()
+        // Tune Opus for crystal-clear voice calls (in-band FEC, no choppy DTX gaps, 48 kbps target)
+        val opusRtpmap = lines.firstOrNull {
+            it.startsWith("a=rtpmap:") && it.contains("opus/48000", ignoreCase = true)
+        }
+        if (opusRtpmap != null) {
+            val opusPt = opusRtpmap.substringAfter("a=rtpmap:").substringBefore(" ")
+            val fmtpIdx = lines.indexOfFirst { it.startsWith("a=fmtp:$opusPt ") }
+            val opusParams = "minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=48000;stereo=0"
+            if (fmtpIdx != -1) {
+                val existing = lines[fmtpIdx]
+                val updated = buildString {
+                    append(existing.trimEnd(';'))
+                    if (!existing.contains("useinbandfec", ignoreCase = true)) append(";useinbandfec=1")
+                    if (!existing.contains("usedtx", ignoreCase = true)) append(";usedtx=0")
+                    if (!existing.contains("maxaveragebitrate", ignoreCase = true)) append(";maxaveragebitrate=48000")
+                }
+                lines[fmtpIdx] = updated
+            } else {
+                val rtpmapIdx = lines.indexOf(opusRtpmap)
+                if (rtpmapIdx != -1) {
+                    lines.add(rtpmapIdx + 1, "a=fmtp:$opusPt $opusParams")
+                }
+            }
+        }
+
         val videoIndex = lines.indexOfFirst { it.startsWith("m=video ") }
         if (videoIndex != -1) {
             val parts = lines[videoIndex].split(" ").toMutableList()
             if (parts.size > 3) {
                 val header = parts.take(3)
                 val payloads = parts.drop(3)
-                val h264 = mutableListOf<String>()
                 val vp8 = mutableListOf<String>()
+                val h264 = mutableListOf<String>()
                 val vp9 = mutableListOf<String>()
                 val others = mutableListOf<String>()
                 for (pt in payloads) {
                     val rtpMap = lines.firstOrNull { it.startsWith("a=rtpmap:$pt ") }?.lowercase().orEmpty()
                     when {
-                        rtpMap.contains("h264/") -> h264 += pt
                         rtpMap.contains("vp8/") -> vp8 += pt
+                        rtpMap.contains("h264/") -> h264 += pt
                         rtpMap.contains("vp9/") -> vp9 += pt
                         else -> others += pt
                     }
@@ -767,14 +978,16 @@ class WebRtcCallManager(
                 val reordered = h264 + vp8 + vp9 + others
                 lines[videoIndex] = (header + reordered).joinToString(" ")
             }
-            // Add target max bandwidth (AS=kbps) if not present
-            val maxKbps = (_qualityMode.value.maxBitrateBps / 1000).coerceIn(500, 4500)
-            val hasBand = lines.drop(videoIndex + 1).takeWhile { !it.startsWith("m=") }.any { it.startsWith("b=AS:") }
-            if (!hasBand) {
-                lines.add(videoIndex + 1, "b=AS:$maxKbps")
-            }
         }
         return lines.joinToString("\r\n")
+    }
+
+    private fun handleRemoteVideoTrack(track: VideoTrack) {
+        Log.d(TAG, "Remote video track received: ${track.id()}")
+        remoteVideoTrack = track
+        track.setEnabled(true)
+        _hasRemoteVideo.value = true
+        mainHandler.post { attachRemoteTrackLocked() }
     }
 
     private val peerObserver = object : PeerConnection.Observer {
@@ -785,21 +998,37 @@ class WebRtcCallManager(
             when (newState) {
                 PeerConnection.IceConnectionState.CONNECTED,
                 PeerConnection.IceConnectionState.COMPLETED -> {
+                    disconnectGracePending = false
                     _connectionState.value = CallConnectionState.CONNECTED
                     applyVideoQualityParameters(_qualityMode.value)
+                    mainHandler.post {
+                        if (!disposed) {
+                            setSpeakerOn(currentSpeakerOn)
+                            attachRemoteTrackLocked()
+                        }
+                    }
                 }
                 PeerConnection.IceConnectionState.DISCONNECTED -> {
                     _connectionState.value = CallConnectionState.RECONNECTING
-                    maybeRestartIce()
+                    scheduleIceRestartAfterGrace(2500L)
                 }
                 PeerConnection.IceConnectionState.FAILED -> {
                     _connectionState.value = CallConnectionState.RECONNECTING
-                    maybeRestartIce()
+                    scheduleIceRestartAfterGrace(800L)
                 }
                 PeerConnection.IceConnectionState.CLOSED -> {
                     _connectionState.value = CallConnectionState.CLOSED
                 }
                 else -> Unit
+            }
+        }
+
+        override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
+            Log.d(TAG, "Peer connection state: $newState")
+            if (newState == PeerConnection.PeerConnectionState.CONNECTED) {
+                disconnectGracePending = false
+                _connectionState.value = CallConnectionState.CONNECTED
+                mainHandler.post { if (!disposed) attachRemoteTrackLocked() }
             }
         }
 
@@ -822,7 +1051,12 @@ class WebRtcCallManager(
 
         override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
 
-        override fun onAddStream(stream: org.webrtc.MediaStream?) {}
+        override fun onAddStream(stream: org.webrtc.MediaStream?) {
+            val vTrack = stream?.videoTracks?.firstOrNull()
+            if (vTrack != null) {
+                handleRemoteVideoTrack(vTrack)
+            }
+        }
 
         override fun onRemoveStream(stream: org.webrtc.MediaStream?) {}
 
@@ -830,33 +1064,37 @@ class WebRtcCallManager(
 
         override fun onRenegotiationNeeded() {}
 
-        override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out org.webrtc.MediaStream>?) {}
+        override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out org.webrtc.MediaStream>?) {
+            val track = receiver?.track()
+            if (track is VideoTrack) {
+                handleRemoteVideoTrack(track)
+            }
+        }
 
         override fun onTrack(transceiver: RtpTransceiver?) {
             val track = transceiver?.receiver?.track() ?: return
             if (track is VideoTrack) {
-                Log.d(TAG, "Remote video track received")
-                remoteVideoTrack = track
-                track.setEnabled(true)
-                mainHandler.post { attachRemoteTrackLocked() }
+                handleRemoteVideoTrack(track)
             }
         }
     }
 
-    private fun maybeRestartIce() {
-        if (!isCaller || disposed || !offerSent) return
+    private fun scheduleIceRestartAfterGrace(delayMs: Long) {
+        if (!isCaller || disposed || !offerSent || disconnectGracePending) return
         val now = System.currentTimeMillis()
-        if (now - lastReconnectAttemptAtMs < 5000L) return
-        lastReconnectAttemptAtMs = now
-        Log.d(TAG, "Attempting automatic ICE restart...")
+        if (now - lastReconnectAttemptAtMs < 7000L) return
+        disconnectGracePending = true
         mainHandler.postDelayed({
+            disconnectGracePending = false
             if (!disposed &&
                 (_connectionState.value == CallConnectionState.RECONNECTING ||
                     _connectionState.value == CallConnectionState.FAILED)
             ) {
+                lastReconnectAttemptAtMs = System.currentTimeMillis()
+                Log.d(TAG, "Attempting automatic ICE restart...")
                 createAndSendOffer(iceRestart = true)
             }
-        }, 1200L)
+        }, delayMs)
     }
 
     private fun startStatsPolling() {
@@ -929,10 +1167,18 @@ class WebRtcCallManager(
             statsExecutor.shutdownNow()
         } catch (_: Exception) {}
 
+        val renderersToRelease = activeRenderers.toList()
+        activeRenderers.clear()
         try {
             localRenderer?.let { localVideoTrack?.removeSink(it) }
             remoteRenderer?.let { remoteVideoTrack?.removeSink(it) }
         } catch (_: Exception) {}
+        renderersToRelease.forEach { renderer ->
+            try { localVideoTrack?.removeSink(renderer) } catch (_: Exception) {}
+            try { remoteVideoTrack?.removeSink(renderer) } catch (_: Exception) {}
+            try { renderer.clearImage() } catch (_: Exception) {}
+            try { renderer.release() } catch (_: Exception) {}
+        }
         localRenderer = null
         remoteRenderer = null
 
@@ -972,9 +1218,12 @@ class WebRtcCallManager(
         } catch (_: Exception) {}
         factory = null
 
-        try {
-            eglBase.release()
-        } catch (_: Exception) {}
+        synchronized(eglLock) {
+            try {
+                _eglBase?.release()
+            } catch (_: Exception) {}
+            _eglBase = null
+        }
 
         restoreAudioRouting()
     }

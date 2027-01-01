@@ -10,8 +10,8 @@
     <string name="tab_settings">Settings</string>
     <string name="tone_locked_title">Global Tone Permanently Locked</string>
     <string name="tone_locked_subtitle">This exact sound plays for all calls, messages, screenshots, and notifications and cannot be changed.</string>
-    <string name="invite_share_text">Join me on BaatCheet v2.0 — free end-to-end encrypted chat with HD video calls, voice notes, full-quality photos/videos, Status viewers, lock-screen alerts &amp; more! Search my username: @%1$s</string>
-    <string name="invite_share_text_no_handle">Join me on BaatCheet v2.0 — free end-to-end encrypted chat with HD video calls, voice notes, full-quality photos/videos, Status viewers, lock-screen alerts &amp; more!</string>
+    <string name="invite_share_text">Join me on BaatCheet v%1$s — free end-to-end encrypted chat with HD video calls, voice notes, full-quality photos/videos, Status viewers, full-screen DP viewer, lock-screen alerts &amp; more! Search my username: @%2$s</string>
+    <string name="invite_share_text_no_handle">Join me on BaatCheet v%1$s — free end-to-end encrypted chat with HD video calls, voice notes, full-quality photos/videos, Status viewers, full-screen DP viewer, lock-screen alerts &amp; more!</string>
     <string name="refer_apk_title">Refer &amp; Share APK</string>
     <string name="refer_apk_subtitle">Send BaatCheet.apk directly to friends via WhatsApp, Quick Share, Bluetooth or Gmail.</string>
     <string name="share_apk_button">Share APK</string>

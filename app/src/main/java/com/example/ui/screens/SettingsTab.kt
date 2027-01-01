@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -87,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.firebase.BaatCheetRepository
+import com.example.data.firebase.PushRelayConfig
 import com.example.data.model.AppUpdateConfig
 import com.example.data.model.LockedToneState
 import com.example.data.model.PrivateProfile
@@ -94,6 +96,7 @@ import com.example.data.model.PublicProfile
 import com.example.data.model.UsernameAvailability
 import com.example.data.preferences.ToneLockManager
 import com.example.ui.components.AppApkShareHelper
+import com.example.ui.components.ProfilePhotoPreview
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.compressAvatarUriToDataUrl
 import com.example.ui.components.formatByteSize
@@ -125,6 +128,13 @@ fun SettingsTab(
     isAppOwner: Boolean = false,
     onCheckForUpdate: () -> Unit = {},
     onOpenOwnerPublishUpdate: () -> Unit = {},
+    onViewProfilePhoto: (ProfilePhotoPreview) -> Unit = {},
+    realtimeBackgroundEnabled: Boolean = false,
+    onToggleRealtimeBackground: (Boolean) -> Unit = {},
+    pushRelayConfig: PushRelayConfig = PushRelayConfig(),
+    isSavingPushRelay: Boolean = false,
+    onSavePushRelay: (url: String, enabled: Boolean) -> Unit = { _, _ -> },
+    onTestPushRelay: (url: String) -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -148,7 +158,7 @@ fun SettingsTab(
             scope.launch {
                 isProcessingPhoto = true
                 val dataUrl = withContext(Dispatchers.IO) {
-                    compressAvatarUriToDataUrl(context, uri, sizePx = 256)
+                    compressAvatarUriToDataUrl(context, uri, sizePx = 384)
                 }
                 isProcessingPhoto = false
                 if (dataUrl != null) {
@@ -306,7 +316,7 @@ fun SettingsTab(
                                         type = "text/plain"
                                         putExtra(
                                             Intent.EXTRA_TEXT,
-                                            context.getString(R.string.invite_share_text, handle)
+                                            AppApkShareHelper.buildInviteMessage(context, handle, appUpdateConfig)
                                         )
                                     }
                                     context.startActivity(Intent.createChooser(sendIntent, "Share @username"))
@@ -378,6 +388,22 @@ fun SettingsTab(
                                 )
                             }
                         }
+                        val hasNewerRemote = AppApkShareHelper.isRemoteUpdateNewer(appUpdateConfig)
+                        if (hasNewerRemote && appUpdateConfig != null) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "v${appUpdateConfig.latestVersionName} link will be included automatically when sharing.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
                         Spacer(modifier = Modifier.height(14.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -388,7 +414,7 @@ fun SettingsTab(
                                     if (!isSharingApk) {
                                         scope.launch {
                                             isSharingApk = true
-                                            AppApkShareHelper.shareApk(context, myHandle)
+                                            AppApkShareHelper.shareApk(context, myHandle, appUpdateConfig)
                                             isSharingApk = false
                                         }
                                     }
@@ -420,7 +446,7 @@ fun SettingsTab(
                                 )
                             }
                             OutlinedButton(
-                                onClick = { AppApkShareHelper.shareInviteText(context, myHandle) },
+                                onClick = { AppApkShareHelper.shareInviteText(context, myHandle, appUpdateConfig) },
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .weight(1f)
@@ -433,7 +459,10 @@ fun SettingsTab(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.share_invite_button))
+                                Text(
+                                    if (hasNewerRemote && appUpdateConfig != null) "v${appUpdateConfig.latestVersionName} Link"
+                                    else stringResource(R.string.share_invite_button)
+                                )
                             }
                         }
                     }
@@ -566,6 +595,220 @@ fun SettingsTab(
                 }
             }
 
+            // Background Alerts & Privacy Control Card
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("background_alerts_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.NotificationsActive,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "Background Alerts",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Surface(
+                                        color = if (realtimeBackgroundEnabled) {
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                        } else {
+                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                        },
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = if (realtimeBackgroundEnabled) "Real-time" else "Private Mode",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (realtimeBackgroundEnabled) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "Instant calls & messages when closed",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = realtimeBackgroundEnabled,
+                                onCheckedChange = onToggleRealtimeBackground,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.testTag("realtime_bg_alerts_switch")
+                            )
+                        }
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.background.copy(alpha = 0.4f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (realtimeBackgroundEnabled) {
+                                    "Keeps a lightweight listener active when closed so calls ring immediately and messages arrive right away. Never uses mic, camera, or location unless you're in a call. Tap 'Turn off' on the notification anytime."
+                                } else {
+                                    "App stops completely when closed — no background 'Active app' indicator. Checks for new messages quietly every ~15 min. Live calls ring when the app is open (or turn this ON for instant calls)."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+
+                        TextButton(
+                            onClick = {
+                                try {
+                                    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                        }
+                                    } else {
+                                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.parse("package:${context.packageName}")
+                                        }
+                                    }
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {
+                                }
+                            },
+                            modifier = Modifier.testTag("system_notif_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.NotificationsActive,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("System notification settings")
+                        }
+
+                        if (pushRelayConfig.enabled && pushRelayConfig.workerUrl.startsWith("https://")) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CheckCircle,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Instant Push Relay active (0% background running)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isAppOwner) {
+                            var workerUrlInput by remember(pushRelayConfig.workerUrl) {
+                                mutableStateOf(pushRelayConfig.workerUrl)
+                            }
+                            var relayEnabledInput by remember(pushRelayConfig.enabled) {
+                                mutableStateOf(pushRelayConfig.enabled)
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text(
+                                text = "Owner Setup: Cloudflare Push Relay (Free)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Paste your deployed Cloudflare Worker HTTPS URL below to turn on instant closed-app notifications for all users (no rebuild needed).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedTextField(
+                                value = workerUrlInput,
+                                onValueChange = { workerUrlInput = it },
+                                label = { Text("Worker URL (https://...workers.dev)") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("push_relay_url_input")
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Enable Push Relay for all users",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Switch(
+                                    checked = relayEnabledInput,
+                                    onCheckedChange = { relayEnabledInput = it },
+                                    modifier = Modifier.testTag("push_relay_enable_switch")
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onTestPushRelay(workerUrlInput) },
+                                    enabled = !isSavingPushRelay && workerUrlInput.trim().startsWith("https://"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("push_relay_test_button")
+                                ) {
+                                    Text("Test")
+                                }
+                                Button(
+                                    onClick = { onSavePushRelay(workerUrlInput, relayEnabledInput) },
+                                    enabled = !isSavingPushRelay,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("push_relay_save_button")
+                                ) {
+                                    Text(if (isSavingPushRelay) "Saving..." else "Save Live")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Appearance & Privacy Card
             item {
                 Card(
@@ -650,6 +893,26 @@ fun SettingsTab(
                                 )
                             }
                         }
+                        val hasDownloadableUpdate = appUpdateConfig != null &&
+                            BuildConfig.VERSION_CODE < appUpdateConfig.latestVersionCode &&
+                            appUpdateConfig.downloadUrl.trim().startsWith("https://")
+                        if (hasDownloadableUpdate && appUpdateConfig != null) {
+                            Button(
+                                onClick = {
+                                    com.example.ui.components.openSafeUpdateUrl(context, appUpdateConfig.downloadUrl)
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("settings_update_now_button")
+                            ) {
+                                Text(
+                                    text = "Update Now (v${appUpdateConfig.latestVersionName})",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -720,7 +983,23 @@ fun SettingsTab(
                     fontWeight = FontWeight.Bold
                 )
                 Spacer(modifier = Modifier.height(18.dp))
-                Box(contentAlignment = Alignment.Center) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(enabled = !avatarBusy) {
+                            showPhotoSheet = false
+                            onViewProfilePhoto(
+                                ProfilePhotoPreview(
+                                    name = publicProfile?.displayName ?: "User",
+                                    photoUrl = currentPhotoUrl,
+                                    uid = publicProfile?.uid.orEmpty(),
+                                    subtitle = publicProfile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                )
+                            )
+                        }
+                        .testTag("settings_preview_full_photo_button")
+                ) {
                     UserAvatar(
                         name = publicProfile?.displayName ?: "User",
                         photoUrl = currentPhotoUrl,
@@ -740,6 +1019,26 @@ fun SettingsTab(
                                 strokeWidth = 3.dp
                             )
                         }
+                    }
+                }
+                if (currentPhotoUrl.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    TextButton(
+                        onClick = {
+                            showPhotoSheet = false
+                            onViewProfilePhoto(
+                                ProfilePhotoPreview(
+                                    name = publicProfile?.displayName ?: "User",
+                                    photoUrl = currentPhotoUrl,
+                                    uid = publicProfile?.uid.orEmpty(),
+                                    subtitle = publicProfile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                )
+                            )
+                        },
+                        enabled = !avatarBusy,
+                        modifier = Modifier.testTag("view_profile_photo_button")
+                    ) {
+                        Text("View full photo")
                     }
                 }
                 Spacer(modifier = Modifier.height(22.dp))

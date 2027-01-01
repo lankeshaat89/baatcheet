@@ -25,9 +25,10 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 
 /**
- * Foreground listener service (foregroundServiceType="remoteMessaging") that delivers
- * real-time message and incoming call notifications even when the app is closed/backgrounded
- * or the device screen is locked.
+ * Optional, user-controlled foreground listener service (foregroundServiceType="remoteMessaging").
+ * Runs ONLY when the user turns on "Instant calls & messages when closed" in Settings.
+ * Shows a transparent notification with a one-tap "Turn off" button and never accesses the
+ * microphone, camera, or location unless inside an active call.
  */
 class BaatCheetNotifyService : Service() {
 
@@ -38,10 +39,6 @@ class BaatCheetNotifyService : Service() {
     private var callsRegistration: ListenerRegistration? = null
     private var listeningUid: String? = null
 
-    private var chatRefsInitialized = false
-    private val lastUnreadCounts = mutableMapOf<String, Long>()
-    private val alertedCallIds = mutableSetOf<String>()
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -51,31 +48,58 @@ class BaatCheetNotifyService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        when (intent?.action) {
+            ACTION_DISABLE_BG_MODE -> {
+                detachListeners()
+                ToneLockManager.stopCallRingtone()
+                BackgroundAlertsPrefs.setRealtimeBackgroundEnabled(this, enabled = false, canStartForeground = false)
+                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP -> {
+                detachListeners()
+                ToneLockManager.stopCallRingtone()
+                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+
+        // Respect user privacy toggle strictly: never run unless opted in
+        if (!BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(this)) {
             detachListeners()
-            ToneLockManager.stopCallRingtone()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+            stopSelf()
+            MessageSyncJobService.schedule(this)
+            return START_NOT_STICKY
+        }
+
+        val promoted = promoteToForeground()
+        val user = try {
+            Firebase.auth.currentUser
+        } catch (e: Exception) {
+            Log.w(TAG, "Firebase auth unavailable in notify service: ${e.message}")
+            null
+        }
+        if (user == null || user.uid.isBlank() || !promoted) {
+            if (promoted) {
+                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+            }
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val user = Firebase.auth.currentUser
-        if (user == null || user.uid.isBlank()) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        promoteToForeground()
         val uid = user.uid
         mainHandler.post {
-            if (!serviceDestroyed) {
+            if (!serviceDestroyed && BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(this)) {
                 attachListenersIfNeeded(uid)
             }
         }
         return START_STICKY
     }
 
-    private fun promoteToForeground() {
+    private fun promoteToForeground(): Boolean {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -86,18 +110,29 @@ class BaatCheetNotifyService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val disableIntent = Intent(this, BaatCheetNotifyService::class.java).apply {
+            action = ACTION_DISABLE_BG_MODE
+        }
+        val disablePending = PendingIntent.getService(
+            this,
+            SERVICE_NOTIFICATION_ID + 1,
+            disableIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val notification = NotificationCompat.Builder(this, ToneLockManager.BACKGROUND_SYNC_CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText("Connected for encrypted messages & calls")
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setSmallIcon(R.drawable.ic_stat_baatcheet)
+            .setContentTitle("${getString(R.string.app_name)} • Real-time alerts ON")
+            .setContentText("Waiting for messages & calls only")
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(pending)
+            .addAction(0, "Turn off", disablePending)
             .build()
 
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     SERVICE_NOTIFICATION_ID,
@@ -107,9 +142,10 @@ class BaatCheetNotifyService : Service() {
             } else {
                 startForeground(SERVICE_NOTIFICATION_ID, notification)
             }
+            true
         } catch (e: Exception) {
             Log.w(TAG, "Unable to enter foreground: ${e.message}")
-            stopSelf()
+            false
         }
     }
 
@@ -119,9 +155,6 @@ class BaatCheetNotifyService : Service() {
         }
         detachListeners()
         listeningUid = uid
-        chatRefsInitialized = false
-        lastUnreadCounts.clear()
-        alertedCallIds.clear()
 
         val db = try {
             FirebaseFirestore.getInstance(getString(R.string.firestore_database_id))
@@ -130,48 +163,34 @@ class BaatCheetNotifyService : Service() {
             return
         }
 
-        // 1. Incoming unread messages listener
+        // 1. Incoming unread messages listener (uses shared baseline to avoid duplicates)
         chatRefsRegistration = db.collection("users").document(uid)
             .collection("chatRefs")
             .addSnapshotListener { snap, error ->
                 if (error != null || snap == null) return@addSnapshotListener
                 val refs = snap.toObjects(ChatRef::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                val currentIds = refs.map { it.chatId }.toSet()
-                lastUnreadCounts.keys.retainAll(currentIds)
+                val newOnes = BackgroundAlertsPrefs.consumeNewUnreadRefs(this, uid, refs)
+                if (isAppForeground) return@addSnapshotListener
 
-                if (!chatRefsInitialized) {
-                    refs.forEach { lastUnreadCounts[it.chatId] = it.unreadCount }
-                    chatRefsInitialized = true
-                    return@addSnapshotListener
-                }
-
-                for (ref in refs) {
-                    val prev = lastUnreadCounts[ref.chatId] ?: 0L
-                    lastUnreadCounts[ref.chatId] = ref.unreadCount
-
-                    if (ref.unreadCount > prev && !ref.muted && ref.lastMessageSenderId != uid) {
-                        val suppressBecauseOpen = isAppForeground && activeOpenChatId == ref.chatId
-                        if (!suppressBecauseOpen && !isAppForeground) {
-                            val preview = when (ref.lastMessageType) {
-                                "IMAGE" -> "New encrypted photo"
-                                "VOICE" -> "New voice note"
-                                "VIDEO" -> "New encrypted video"
-                                else -> "New encrypted message"
-                            }
-                            val senderTitle = if (ref.chatType == "GROUP" && ref.lastMessageSenderName.isNotBlank()) {
-                                "${ref.title} • ${ref.lastMessageSenderName}"
-                            } else {
-                                ref.title.ifBlank { ref.lastMessageSenderName.ifBlank { "BaatCheet" } }
-                            }
-                            ToneLockManager.postIncomingNotification(
-                                context = this,
-                                senderName = senderTitle,
-                                messagePreview = preview,
-                                lockedTone = LockedToneState(isLocked = true),
-                                chatId = ref.chatId
-                            )
-                        }
+                for (ref in newOnes) {
+                    val preview = when (ref.lastMessageType) {
+                        "IMAGE" -> "New encrypted photo"
+                        "VOICE" -> "New voice note"
+                        "VIDEO" -> "New encrypted video"
+                        else -> "New encrypted message"
                     }
+                    val senderTitle = if (ref.chatType == "GROUP" && ref.lastMessageSenderName.isNotBlank()) {
+                        "${ref.title} • ${ref.lastMessageSenderName}"
+                    } else {
+                        ref.title.ifBlank { ref.lastMessageSenderName.ifBlank { "BaatCheet" } }
+                    }
+                    ToneLockManager.postIncomingNotification(
+                        context = this,
+                        senderName = senderTitle,
+                        messagePreview = preview,
+                        lockedTone = LockedToneState(isLocked = true),
+                        chatId = ref.chatId
+                    )
                 }
             }
 
@@ -186,7 +205,7 @@ class BaatCheetNotifyService : Service() {
                 }
 
                 if (activeRinging != null) {
-                    if (alertedCallIds.add(activeRinging.id) && !isAppForeground) {
+                    if (!isAppForeground && BackgroundAlertsPrefs.markCallAlerted(this, activeRinging.id)) {
                         ToneLockManager.startCallRingtoneLoop(this)
                         ToneLockManager.postIncomingCallNotification(
                             context = this,
@@ -226,6 +245,7 @@ class BaatCheetNotifyService : Service() {
         private const val TAG = "BaatCheetNotifyService"
         private const val SERVICE_NOTIFICATION_ID = 9000
         private const val ACTION_STOP = "com.example.action.STOP_NOTIFY_SERVICE"
+        private const val ACTION_DISABLE_BG_MODE = "com.example.action.DISABLE_BG_ALERTS"
 
         @Volatile
         var isAppForeground: Boolean = false
@@ -234,7 +254,13 @@ class BaatCheetNotifyService : Service() {
         var activeOpenChatId: String? = null
 
         fun start(context: Context) {
-            if (Firebase.auth.currentUser == null) return
+            if (!BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(context)) return
+            val signedIn = try {
+                Firebase.auth.currentUser != null
+            } catch (_: Exception) {
+                false
+            }
+            if (!signedIn) return
             val intent = Intent(context.applicationContext, BaatCheetNotifyService::class.java)
             try {
                 ContextCompat.startForegroundService(context.applicationContext, intent)
@@ -245,17 +271,10 @@ class BaatCheetNotifyService : Service() {
 
         fun stop(context: Context) {
             try {
-                val intent = Intent(context.applicationContext, BaatCheetNotifyService::class.java).apply {
-                    action = ACTION_STOP
-                }
-                context.applicationContext.startService(intent)
-            } catch (_: Exception) {
-                try {
-                    context.applicationContext.stopService(
-                        Intent(context.applicationContext, BaatCheetNotifyService::class.java)
-                    )
-                } catch (_: Exception) {}
-            }
+                context.applicationContext.stopService(
+                    Intent(context.applicationContext, BaatCheetNotifyService::class.java)
+                )
+            } catch (_: Exception) {}
         }
     }
 }

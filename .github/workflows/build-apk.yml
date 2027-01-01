@@ -73,7 +73,8 @@ jobs:
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk "dist/${{ steps.app_version.outputs.apk_name }}"
-          ls -lh "dist/${{ steps.app_version.outputs.apk_name }}"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/BaatCheet-latest.apk"
+          ls -lh dist/
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -91,6 +92,8 @@ jobs:
           name: BaatCheet v${{ steps.app_version.outputs.name }} (Build ${{ steps.app_version.outputs.code }})
           body: |
             Installable APK built automatically from the latest sync.
-            Download `${{ steps.app_version.outputs.apk_name }}` directly below.
-          files: dist/${{ steps.app_version.outputs.apk_name }}
+            Download `${{ steps.app_version.outputs.apk_name }}` or `BaatCheet-latest.apk` directly below.
+          files: |
+            dist/${{ steps.app_version.outputs.apk_name }}
+            dist/BaatCheet-latest.apk
           make_latest: "true"

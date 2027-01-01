@@ -18,6 +18,7 @@ import com.example.data.model.PrivateProfile
 import com.example.data.model.PublicProfile
 import com.example.data.model.StatusUpdate
 import com.example.data.model.StatusViewer
+import com.example.data.notifications.PushRelayClient
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -43,16 +44,22 @@ import java.util.Date
 import java.util.UUID
 import javax.crypto.SecretKey
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+
 class BaatCheetRepository(
     private val db: FirebaseFirestore,
     private val crypto: E2eeCryptoManager,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val mediaDiskCacheDir: java.io.File? = null
 ) {
     constructor(context: Context, userId: String) : this(
         db = FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
         ),
-        crypto = E2eeCryptoManager(context.applicationContext, userId)
+        crypto = E2eeCryptoManager(context.applicationContext, userId),
+        mediaDiskCacheDir = java.io.File(context.applicationContext.cacheDir, "baatcheet_media_cache")
     )
 
     private fun requireUserId(): String {
@@ -60,13 +67,50 @@ class BaatCheetRepository(
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
     }
 
+    fun getMyPublicKeyBase64(): String {
+        return try {
+            crypto.getOrCreatePublicKeyBase64()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun decryptChatRefPreview(
+        ref: ChatRef,
+        livePeerPublicKey: String = "",
+        memberPeerPublicKey: String = ""
+    ): String {
+        if (ref.lastMessageCipher.isBlank() || ref.lastMessageIv.isBlank()) {
+            return when (ref.lastMessageType) {
+                "SYSTEM" -> "End-to-end encrypted chat ready"
+                else -> ""
+            }
+        }
+        val keys = buildCandidateKeys(
+            chatId = ref.chatId,
+            chatRef = ref,
+            livePeerPublicKey = livePeerPublicKey,
+            memberPeerPublicKey = memberPeerPublicKey
+        )
+        return crypto.decryptTextWithKeys(ref.lastMessageCipher, ref.lastMessageIv, keys)
+    }
+
     // ---- 1. User Profile Initialization & Presence ----
 
-    suspend fun ensureUserProfiles(user: FirebaseUser): Result<PrivateProfile> {
+    suspend fun ensureUserProfiles(
+        user: FirebaseUser,
+        onKeyRestored: () -> Unit = {}
+    ): Result<PrivateProfile> {
         val uid = user.uid
         val publicPath = "publicProfiles/$uid"
         val privatePath = "users/$uid/private/profile"
         return try {
+            val keyRestored = withContext(Dispatchers.IO) {
+                syncOrRestoreCloudKeyBackup(uid)
+            }
+            if (keyRestored) {
+                onKeyRestored()
+            }
             val publicKey = withContext(Dispatchers.IO) { crypto.getOrCreatePublicKeyBase64() }
             val displayName = (user.displayName?.takeIf { it.isNotBlank() }
                 ?: user.email?.substringBefore("@")
@@ -74,7 +118,11 @@ class BaatCheetRepository(
             val photoUrl = user.photoUrl?.toString().orEmpty().take(1000)
 
             val pubRef = db.collection("publicProfiles").document(uid)
-            val pubSnap = pubRef.get().await()
+            val pubSnap = try {
+                pubRef.get().await()
+            } catch (e: Exception) {
+                pubRef.get(com.google.firebase.firestore.Source.CACHE).await()
+            }
             if (!pubSnap.exists()) {
                 val pubPayload = mapOf(
                     "uid" to uid,
@@ -89,6 +137,8 @@ class BaatCheetRepository(
                 )
                 pubRef.set(pubPayload).await()
             } else {
+                val oldKey = pubSnap.getString("publicKey").orEmpty()
+                val existingHandle = normalizeUsername(pubSnap.getString("username").orEmpty())
                 pubRef.update(
                     mapOf(
                         "publicKey" to publicKey,
@@ -97,6 +147,17 @@ class BaatCheetRepository(
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
+                if (oldKey != publicKey && publicKey.isNotBlank()) {
+                    if (isValidUsernameFormat(existingHandle)) {
+                        try {
+                            db.collection("usernames").document(existingHandle)
+                                .update(mapOf("publicKey" to publicKey))
+                                .await()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    propagateProfileToChats(uid = uid, publicKey = publicKey)
+                }
             }
 
             val privRef = db.collection("users").document(uid)
@@ -126,6 +187,79 @@ class BaatCheetRepository(
         }
     }
 
+    /**
+     * Restores the owner's encrypted EC P-256 keypair from users/{uid}/private/e2eeKey after
+     * Clear Data / reinstall / new device login, or uploads the current keypair if no backup exists yet.
+     */
+    private suspend fun syncOrRestoreCloudKeyBackup(uid: String): Boolean {
+        return try {
+            val backupRef = db.collection("users").document(uid)
+                .collection("private").document("e2eeKey")
+            val snap = try {
+                backupRef.get(com.google.firebase.firestore.Source.SERVER).await()
+            } catch (_: Exception) {
+                try {
+                    backupRef.get().await()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (snap != null && snap.exists()) {
+                val backup = com.example.data.crypto.CloudKeyBackup(
+                    publicKey = snap.getString("publicKey").orEmpty(),
+                    wrappedPrivateKey = snap.getString("wrappedPrivateKey").orEmpty(),
+                    iv = snap.getString("iv").orEmpty(),
+                    previousKeys = (snap.get("previousKeys") as? List<*>)
+                        ?.mapNotNull { it as? String }
+                        .orEmpty()
+                )
+                val restored = crypto.restoreFromCloudBackup(backup)
+                if (restored) {
+                    // Persist merged previousKeys (e.g., if a temp key existed before restore finished)
+                    val merged = crypto.exportCloudBackup()
+                    if (merged.previousKeys.size > backup.previousKeys.size) {
+                        try {
+                            backupRef.set(
+                                mapOf(
+                                    "uid" to uid,
+                                    "publicKey" to merged.publicKey.take(1024),
+                                    "wrappedPrivateKey" to merged.wrappedPrivateKey.take(4096),
+                                    "iv" to merged.iv.take(128),
+                                    "previousKeys" to merged.previousKeys.take(8),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                restored
+            } else {
+                val exported = crypto.exportCloudBackup()
+                if (exported.publicKey.isNotBlank() && exported.wrappedPrivateKey.isNotBlank()) {
+                    try {
+                        backupRef.set(
+                            mapOf(
+                                "uid" to uid,
+                                "publicKey" to exported.publicKey.take(1024),
+                                "wrappedPrivateKey" to exported.wrappedPrivateKey.take(4096),
+                                "iv" to exported.iv.take(128),
+                                "previousKeys" to exported.previousKeys.take(8),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    } catch (_: Exception) {
+                    }
+                }
+                false
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun observePublicProfile(userId: String): Flow<PublicProfile?> = flow {
         val path = "publicProfiles/$userId"
         emitAll(
@@ -134,6 +268,19 @@ class BaatCheetRepository(
                 .map { snap -> snap.toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
                 .catch { error -> logFlowError(error, OperationType.GET, path, userId); throw error }
         )
+    }
+
+    suspend fun fetchPublicProfile(userId: String): PublicProfile? {
+        if (userId.isBlank()) return null
+        return try {
+            val snap = db.collection("publicProfiles").document(userId).get().await()
+            snap.toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "publicProfiles/$userId")
+            null
+        }
     }
 
     fun observePrivateProfile(userId: String): Flow<PrivateProfile?> = flow {
@@ -200,15 +347,29 @@ class BaatCheetRepository(
                     transaction.delete(oldSnap.reference)
                 }
 
+                val freshDisplayName = pubSnap.getString("displayName")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: me.displayName.ifBlank { candidate }
+                val freshPhotoUrl = pubSnap.getString("photoUrl").orEmpty()
+                    .ifBlank { me.photoUrl }
+
                 if (!newSnap.exists()) {
                     val reservation = buildMap<String, Any> {
                         put("uid", uid)
-                        put("displayName", me.displayName.ifBlank { candidate }.take(80))
-                        if (me.photoUrl.isNotBlank()) put("photoUrl", me.photoUrl.take(MAX_AVATAR_URL_CHARS))
+                        put("displayName", freshDisplayName.take(80))
+                        if (freshPhotoUrl.isNotBlank()) put("photoUrl", freshPhotoUrl.take(MAX_AVATAR_URL_CHARS))
                         put("publicKey", publicKey.take(1024))
                         put("createdAt", FieldValue.serverTimestamp())
                     }
                     transaction.set(newRef, reservation)
+                } else {
+                    transaction.update(
+                        newRef,
+                        buildMap<String, Any> {
+                            put("displayName", freshDisplayName.take(80))
+                            put("photoUrl", freshPhotoUrl.take(MAX_AVATAR_URL_CHARS))
+                        }
+                    )
                 }
 
                 transaction.update(
@@ -279,7 +440,8 @@ class BaatCheetRepository(
         return try {
             val cleanName = displayName.trim().take(80)
             require(cleanName.isNotEmpty()) { "Name cannot be empty" }
-            db.collection("publicProfiles").document(uid).update(
+            val pubRef = db.collection("publicProfiles").document(uid)
+            pubRef.update(
                 mapOf(
                     "displayName" to cleanName,
                     "displayNameLower" to cleanName.lowercase(),
@@ -289,7 +451,13 @@ class BaatCheetRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
-            val cleanHandle = normalizeUsername(currentUsername)
+            val cleanHandle = normalizeUsername(currentUsername).ifBlank {
+                try {
+                    normalizeUsername(pubRef.get().await().getString("username").orEmpty())
+                } catch (_: Exception) {
+                    ""
+                }
+            }
             if (isValidUsernameFormat(cleanHandle)) {
                 try {
                     db.collection("usernames").document(cleanHandle)
@@ -299,6 +467,7 @@ class BaatCheetRepository(
                     // Best-effort cached name refresh
                 }
             }
+            propagateProfileToChats(uid = uid, displayName = cleanName)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -317,14 +486,21 @@ class BaatCheetRepository(
         return try {
             val cleanPhoto = photoUrl.trim()
             require(cleanPhoto.length <= MAX_AVATAR_URL_CHARS) { "Profile photo is too large" }
-            db.collection("publicProfiles").document(uid).update(
+            val pubRef = db.collection("publicProfiles").document(uid)
+            pubRef.update(
                 mapOf(
                     "photoUrl" to cleanPhoto,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
 
-            val cleanHandle = normalizeUsername(currentUsername)
+            val cleanHandle = normalizeUsername(currentUsername).ifBlank {
+                try {
+                    normalizeUsername(pubRef.get().await().getString("username").orEmpty())
+                } catch (_: Exception) {
+                    ""
+                }
+            }
             if (isValidUsernameFormat(cleanHandle)) {
                 try {
                     db.collection("usernames").document(cleanHandle)
@@ -334,45 +510,64 @@ class BaatCheetRepository(
                 }
             }
 
-            // Best-effort propagate avatar to existing chats so peers see it right away
-            try {
-                val myRefs = db.collection("users").document(uid)
-                    .collection("chatRefs").limit(50).get().await()
-                for (doc in myRefs.documents) {
-                    val chatId = doc.getString("chatId") ?: doc.id
-                    val chatType = doc.getString("chatType").orEmpty()
-                    val peerUid = doc.getString("peerUid").orEmpty()
-                    try {
-                        db.collection("chats").document(chatId)
-                            .collection("members").document(uid)
-                            .update(mapOf("photoUrl" to cleanPhoto))
-                            .await()
-                    } catch (_: Exception) {
-                    }
-                    if (chatType == "DIRECT" && peerUid.isNotBlank() && peerUid != uid) {
-                        try {
-                            db.collection("users").document(peerUid)
-                                .collection("chatRefs").document(chatId)
-                                .update(
-                                    mapOf(
-                                        "photoUrl" to cleanPhoto,
-                                        "updatedAt" to FieldValue.serverTimestamp()
-                                    )
-                                )
-                                .await()
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            }
-
+            propagateProfileToChats(uid = uid, photoUrl = cleanPhoto)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Immediately propagates display name and/or profile photo changes into all existing
+     * chat member docs and direct-chat peer inbox references so peers see changes right away.
+     */
+    private suspend fun propagateProfileToChats(
+        uid: String,
+        displayName: String? = null,
+        photoUrl: String? = null,
+        publicKey: String? = null
+    ) {
+        if (displayName == null && photoUrl == null && publicKey == null) return
+        try {
+            val myRefs = db.collection("users").document(uid)
+                .collection("chatRefs").limit(100).get().await()
+            val memberUpdates = buildMap<String, Any> {
+                if (displayName != null) put("displayName", displayName)
+                if (photoUrl != null) put("photoUrl", photoUrl)
+                if (publicKey != null) put("publicKey", publicKey.take(1024))
+            }
+            val peerRefUpdates = buildMap<String, Any> {
+                if (displayName != null) put("title", displayName)
+                if (photoUrl != null) put("photoUrl", photoUrl)
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            for (doc in myRefs.documents) {
+                val chatId = doc.getString("chatId") ?: doc.id
+                val chatType = doc.getString("chatType").orEmpty()
+                val peerUid = doc.getString("peerUid").orEmpty()
+                try {
+                    db.collection("chats").document(chatId)
+                        .collection("members").document(uid)
+                        .update(memberUpdates)
+                        .await()
+                } catch (_: Exception) {
+                }
+                if (chatType == "DIRECT" && peerUid.isNotBlank() && peerUid != uid &&
+                    (displayName != null || photoUrl != null)
+                ) {
+                    try {
+                        db.collection("users").document(peerUid)
+                            .collection("chatRefs").document(chatId)
+                            .update(peerRefUpdates)
+                            .await()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -448,16 +643,7 @@ class BaatCheetRepository(
                 .map { snap ->
                     snap.toObjects(ChatRef::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .map { ref ->
-                            val preview = if (ref.lastMessageCipher.isNotBlank() && ref.lastMessageIv.isNotBlank()) {
-                                val key = resolveKeyForChatRef(ref)
-                                crypto.decryptText(ref.lastMessageCipher, ref.lastMessageIv, key)
-                            } else {
-                                when (ref.lastMessageType) {
-                                    "SYSTEM" -> "End-to-end encrypted chat ready"
-                                    else -> ""
-                                }
-                            }
-                            DecryptedChatRef(ref = ref, previewText = preview)
+                            DecryptedChatRef(ref = ref, previewText = decryptChatRefPreview(ref))
                         }
                         .sortedWith(
                             compareByDescending<DecryptedChatRef> { it.ref.pinned }
@@ -479,7 +665,11 @@ class BaatCheetRepository(
         )
     }
 
-    fun observeChatMembers(chatId: String, currentUserId: String): Flow<List<ChatMember>> = flow {
+    fun observeChatMembers(
+        chatId: String,
+        currentUserId: String,
+        onGroupKeyUnwrapped: () -> Unit = {}
+    ): Flow<List<ChatMember>> = flow {
         val path = "chats/$chatId/members"
         emitAll(
             db.collection("chats").document(chatId).collection("members")
@@ -488,7 +678,11 @@ class BaatCheetRepository(
                     val list = snap.toObjects(ChatMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                     // Unwrap group key automatically from current user's member document if present
                     list.firstOrNull { it.uid == currentUserId }?.wrappedKey?.takeIf { it.isNotBlank() }?.let { wrapped ->
-                        crypto.unwrapGroupKey(wrapped, chatId)
+                        val hadKey = crypto.getCachedGroupKey(chatId) != null
+                        val unwrapped = crypto.unwrapGroupKey(wrapped, chatId)
+                        if (!hadKey && unwrapped != null) {
+                            onGroupKeyUnwrapped()
+                        }
                     }
                     list.sortedWith(compareByDescending<ChatMember> { it.role == "ADMIN" }.thenBy { it.displayName })
                 }
@@ -522,7 +716,13 @@ class BaatCheetRepository(
             val safeMyKey = me.publicKey.ifBlank {
                 withContext(Dispatchers.IO) { crypto.getOrCreatePublicKeyBase64() }
             }.take(1024)
-            val safePeerKey = peer.publicKey.take(1024)
+            val fetchedPeerKey = try {
+                db.collection("publicProfiles").document(peer.uid).get().await()
+                    .getString("publicKey").orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            val safePeerKey = fetchedPeerKey.ifBlank { peer.publicKey }.take(1024)
             val safeMyPhoto = me.photoUrl.take(MAX_AVATAR_URL_CHARS)
             val safePeerPhoto = peer.photoUrl.take(MAX_AVATAR_URL_CHARS)
 
@@ -651,11 +851,15 @@ class BaatCheetRepository(
             require(cleanTitle.isNotEmpty()) { "Group name is required" }
 
             val chatId = "grp_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-            val allMembers = (listOf(me) + selectedMembers).distinctBy { it.uid }
+            val myPubKey = me.publicKey.ifBlank {
+                withContext(Dispatchers.IO) { crypto.getOrCreatePublicKeyBase64() }
+            }
+            val meWithKey = me.copy(publicKey = myPubKey)
+            val allMembers = (listOf(meWithKey) + selectedMembers).distinctBy { it.uid }
             val groupKey = crypto.generateGroupKey()
             crypto.cacheGroupKey(chatId, groupKey)
 
-            val safetyNumber = crypto.computeSafetyNumber(chatId, me.publicKey)
+            val safetyNumber = crypto.computeSafetyNumber(chatId, myPubKey)
             val chatDoc = db.collection("chats").document(chatId)
             chatDoc.set(
                 mapOf(
@@ -675,14 +879,22 @@ class BaatCheetRepository(
 
             for (member in allMembers) {
                 val role = if (member.uid == uid) "ADMIN" else "MEMBER"
-                val wrappedKey = crypto.wrapGroupKeyForMember(groupKey, member.publicKey, chatId)
+                val freshPub = member.publicKey.ifBlank {
+                    try {
+                        db.collection("publicProfiles").document(member.uid).get().await()
+                            .getString("publicKey").orEmpty()
+                    } catch (_: Exception) {
+                        ""
+                    }
+                }
+                val wrappedKey = crypto.wrapGroupKeyForMember(groupKey, freshPub, chatId)
                 chatDoc.collection("members").document(member.uid).set(
                     mapOf(
                         "uid" to member.uid,
                         "displayName" to member.displayName.take(80),
                         "photoUrl" to member.photoUrl.take(MAX_AVATAR_URL_CHARS),
                         "role" to role,
-                        "publicKey" to member.publicKey,
+                        "publicKey" to freshPub.take(1024),
                         "wrappedKey" to wrappedKey,
                         "typing" to false,
                         "joinedAt" to FieldValue.serverTimestamp()
@@ -725,10 +937,18 @@ class BaatCheetRepository(
         currentMemberCount: Long
     ): Result<Unit> {
         return try {
-            requireUserId()
+            val myUid = requireUserId()
             val chatDoc = db.collection("chats").document(chatRoom.id)
-            val existingKey = crypto.getCachedGroupKey(chatRoom.id) ?: crypto.deriveFallbackKey(chatRoom.id)
-            val wrappedKey = crypto.wrapGroupKeyForMember(existingKey, newMember.publicKey, chatRoom.id)
+            val existingKey = ensureGroupKeyLoaded(chatRoom.id, myUid) ?: crypto.deriveFallbackKey(chatRoom.id)
+            val freshNewMemberKey = newMember.publicKey.ifBlank {
+                try {
+                    db.collection("publicProfiles").document(newMember.uid).get().await()
+                        .getString("publicKey").orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+            val wrappedKey = crypto.wrapGroupKeyForMember(existingKey, freshNewMemberKey, chatRoom.id)
 
             chatDoc.collection("members").document(newMember.uid).set(
                 mapOf(
@@ -736,7 +956,7 @@ class BaatCheetRepository(
                     "displayName" to newMember.displayName.take(80),
                     "photoUrl" to newMember.photoUrl.take(MAX_AVATAR_URL_CHARS),
                     "role" to "MEMBER",
-                    "publicKey" to newMember.publicKey,
+                    "publicKey" to freshNewMemberKey.take(1024),
                     "wrappedKey" to wrappedKey,
                     "typing" to false,
                     "joinedAt" to FieldValue.serverTimestamp()
@@ -937,40 +1157,114 @@ class BaatCheetRepository(
     fun observeMessages(
         chatId: String,
         chatRef: ChatRef?,
-        currentUserId: String
+        currentUserId: String,
+        livePeerPublicKey: String = "",
+        memberPeerPublicKey: String = ""
     ): Flow<List<DecryptedMessage>> = flow {
         val path = "chats/$chatId/messages"
+        val isDirect = (chatRef?.chatType == "DIRECT") || chatId.startsWith("dm_")
+        var resolvedPeerKey = livePeerPublicKey.ifBlank { memberPeerPublicKey }.ifBlank { chatRef?.peerPublicKey.orEmpty() }
+        if (isDirect && resolvedPeerKey.isBlank() && !chatRef?.peerUid.isNullOrBlank()) {
+            resolvedPeerKey = try {
+                db.collection("publicProfiles").document(chatRef!!.peerUid).get().await()
+                    .getString("publicKey").orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+        } else if (!isDirect) {
+            ensureGroupKeyLoaded(chatId, currentUserId)
+        }
+        var serverRefreshAttempted = false
         emitAll(
             db.collection("chats").document(chatId).collection("messages")
                 .orderBy("createdAt", Query.Direction.ASCENDING)
                 .limit(200)
                 .snapshots()
                 .map { snap ->
-                    val key = if (chatRef != null) resolveKeyForChatRef(chatRef) else crypto.deriveFallbackKey(chatId)
-                    snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .map { msg ->
-                            val plain = when {
-                                msg.deletedForAll && msg.viewedOnce -> "Viewed • Auto-deleted"
-                                msg.deletedForAll -> "This message was deleted"
-                                else -> crypto.decryptText(msg.ciphertext, msg.iv, key)
-                            }
-                            val replyPlain = if (msg.replyToPreview.isNotBlank() && msg.replyToPreviewIv.isNotBlank()) {
-                                crypto.decryptText(msg.replyToPreview, msg.replyToPreviewIv, key)
-                            } else ""
-                            val mediaBytes = if (!msg.deletedForAll && msg.mediaCipher.isNotBlank() && msg.mediaIv.isNotBlank()) {
-                                try {
-                                    crypto.decryptBytes(msg.mediaCipher, msg.mediaIv, key)
-                                } catch (_: Exception) {
-                                    null
-                                }
-                            } else null
-                            DecryptedMessage(
-                                message = msg,
-                                plainText = plain,
-                                replyPlainText = replyPlain,
-                                mediaBytes = mediaBytes
-                            )
+                    val rawMessages = snap.toObjects(
+                        ChatMessage::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                    var candidateKeys = buildCandidateKeys(
+                        chatId = chatId,
+                        chatRef = chatRef,
+                        livePeerPublicKey = livePeerPublicKey.ifBlank { resolvedPeerKey },
+                        memberPeerPublicKey = memberPeerPublicKey
+                    )
+                    var decoded = rawMessages.map { msg ->
+                        val plain = when {
+                            msg.deletedForAll && msg.viewedOnce -> "Viewed • Auto-deleted"
+                            msg.deletedForAll -> "This message was deleted"
+                            else -> crypto.decryptTextWithKeys(msg.ciphertext, msg.iv, candidateKeys)
                         }
+                        val replyPlain = if (msg.replyToPreview.isNotBlank() && msg.replyToPreviewIv.isNotBlank()) {
+                            crypto.decryptTextWithKeys(msg.replyToPreview, msg.replyToPreviewIv, candidateKeys)
+                        } else ""
+                        val mediaBytes = if (!msg.deletedForAll && msg.mediaCipher.isNotBlank() && msg.mediaIv.isNotBlank()) {
+                            crypto.tryDecryptBytesWithKeys(msg.mediaCipher, msg.mediaIv, candidateKeys)
+                        } else null
+                        DecryptedMessage(
+                            message = msg,
+                            plainText = plain,
+                            replyPlainText = replyPlain,
+                            mediaBytes = mediaBytes
+                        )
+                    }
+                    // If any direct message couldn't decrypt, fetch peer's latest server key once and retry
+                    if (isDirect && !serverRefreshAttempted &&
+                        decoded.any { !it.message.deletedForAll && it.plainText == E2eeCryptoManager.UNDECRYPTABLE_PLACEHOLDER }
+                    ) {
+                        serverRefreshAttempted = true
+                        val peerUid = chatRef?.peerUid?.takeIf { it.isNotBlank() }
+                            ?: rawMessages.firstOrNull { it.senderId.isNotBlank() && it.senderId != currentUserId }?.senderId.orEmpty()
+                        if (peerUid.isNotBlank()) {
+                            val freshServerKey = try {
+                                db.collection("publicProfiles").document(peerUid)
+                                    .get(com.google.firebase.firestore.Source.SERVER).await()
+                                    .getString("publicKey").orEmpty()
+                            } catch (_: Exception) {
+                                ""
+                            }
+                            if (freshServerKey.isNotBlank() && freshServerKey != resolvedPeerKey) {
+                                resolvedPeerKey = freshServerKey
+                                candidateKeys = buildCandidateKeys(
+                                    chatId = chatId,
+                                    chatRef = chatRef,
+                                    livePeerPublicKey = freshServerKey,
+                                    memberPeerPublicKey = memberPeerPublicKey
+                                )
+                                if (chatRef != null && chatRef.peerPublicKey != freshServerKey) {
+                                    try {
+                                        db.collection("users").document(currentUserId)
+                                            .collection("chatRefs").document(chatId)
+                                            .update(mapOf("peerPublicKey" to freshServerKey.take(1024)))
+                                            .await()
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                                decoded = rawMessages.map { msg ->
+                                    val plain = when {
+                                        msg.deletedForAll && msg.viewedOnce -> "Viewed • Auto-deleted"
+                                        msg.deletedForAll -> "This message was deleted"
+                                        else -> crypto.decryptTextWithKeys(msg.ciphertext, msg.iv, candidateKeys)
+                                    }
+                                    val replyPlain = if (msg.replyToPreview.isNotBlank() && msg.replyToPreviewIv.isNotBlank()) {
+                                        crypto.decryptTextWithKeys(msg.replyToPreview, msg.replyToPreviewIv, candidateKeys)
+                                    } else ""
+                                    val mediaBytes = if (!msg.deletedForAll && msg.mediaCipher.isNotBlank() && msg.mediaIv.isNotBlank()) {
+                                        crypto.tryDecryptBytesWithKeys(msg.mediaCipher, msg.mediaIv, candidateKeys)
+                                    } else null
+                                    DecryptedMessage(
+                                        message = msg,
+                                        plainText = plain,
+                                        replyPlainText = replyPlain,
+                                        mediaBytes = mediaBytes
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    decoded
                 }
                 .catch { error -> logFlowError(error, OperationType.LIST, path, currentUserId); throw error }
                 .flowOn(Dispatchers.Default)
@@ -988,11 +1282,47 @@ class BaatCheetRepository(
         replyToId: String = "",
         replyToPlainText: String = "",
         memberUids: List<String> = emptyList(),
-        viewOnce: Boolean = false
+        viewOnce: Boolean = false,
+        livePeerPublicKey: String = "",
+        memberPeerPublicKey: String = ""
     ): Result<Unit> {
         return try {
             val uid = requireUserId()
-            val key = resolveKeyForChatRef(chatRef)
+            val isDirect = chatRef.chatType == "DIRECT" || chatId.startsWith("dm_")
+            val peerUid = chatRef.peerUid.ifBlank {
+                if (isDirect) memberUids.firstOrNull { it.isNotBlank() && it != uid }.orEmpty() else ""
+            }
+            val key = if (isDirect) {
+                var freshPeerKey = livePeerPublicKey.ifBlank { memberPeerPublicKey }.ifBlank { chatRef.peerPublicKey }
+                if (peerUid.isNotBlank()) {
+                    val serverKey = try {
+                        db.collection("publicProfiles").document(peerUid)
+                            .get(com.google.firebase.firestore.Source.SERVER).await()
+                            .getString("publicKey").orEmpty()
+                    } catch (_: Exception) {
+                        try {
+                            db.collection("publicProfiles").document(peerUid).get().await()
+                                .getString("publicKey").orEmpty()
+                        } catch (_: Exception) {
+                            ""
+                        }
+                    }
+                    if (serverKey.isNotBlank()) {
+                        freshPeerKey = serverKey
+                        if (chatRef.peerPublicKey != serverKey) {
+                            try {
+                                db.collection("users").document(uid).collection("chatRefs").document(chatId)
+                                    .update(mapOf("peerPublicKey" to serverKey.take(1024)))
+                                    .await()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+                crypto.deriveDirectKey(freshPeerKey, chatId)
+            } else {
+                ensureGroupKeyLoaded(chatId, uid) ?: crypto.deriveFallbackKey(chatId)
+            }
             val bodyText = text.trim().ifEmpty {
                 when (messageType) {
                     "IMAGE" -> "Photo"
@@ -1126,6 +1456,22 @@ class BaatCheetRepository(
                 }
             }
 
+            val pushRecipients = targets.filter { it != uid }
+            if (pushRecipients.isNotEmpty()) {
+                val pushTitle = if (chatRef.chatType == "GROUP" && chatRef.title.isNotBlank()) {
+                    "${chatRef.title} • ${senderName.ifBlank { "BaatCheet" }}"
+                } else {
+                    senderName.ifBlank { "BaatCheet" }
+                }
+                PushRelayClient.notifyMessageSent(
+                    chatId = chatId,
+                    recipientUids = pushRecipients,
+                    title = pushTitle,
+                    messageType = messageType,
+                    viewOnce = viewOnce
+                )
+            }
+
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1226,7 +1572,7 @@ class BaatCheetRepository(
                 }
             } catch (_: Exception) {
             }
-            evictMediaBytes("msg_${chatId}_$messageId")
+            evictMediaBytes("msg_${chatId}_$messageId", mediaDiskCacheDir)
 
             db.collection("chats").document(chatId).collection("messages").document(messageId)
                 .update(
@@ -1418,79 +1764,194 @@ class BaatCheetRepository(
     suspend fun loadMessageMediaBytes(
         chatId: String,
         chatRef: ChatRef?,
-        message: ChatMessage
-    ): ByteArray? {
-        if (message.deletedForAll) return null
+        message: ChatMessage,
+        livePeerPublicKey: String = "",
+        memberPeerPublicKey: String = ""
+    ): ByteArray? = coroutineScope {
+        if (message.deletedForAll) return@coroutineScope null
         val cacheKey = "msg_${chatId}_${message.id}"
-        getCachedMediaBytes(cacheKey)?.let { return it }
-        return try {
-            val key = if (chatRef != null) resolveKeyForChatRef(chatRef) else crypto.deriveFallbackKey(chatId)
-            val result = when {
-                message.mediaCipher.isNotBlank() && message.mediaIv.isNotBlank() -> {
-                    crypto.decryptBytes(message.mediaCipher, message.mediaIv, key)
-                }
-                message.mediaChunkCount > 0L -> {
-                    val snap = db.collection("chats").document(chatId)
-                        .collection("messages").document(message.id)
-                        .collection("chunks")
-                        .orderBy("chunkIndex", Query.Direction.ASCENDING)
-                        .get().await()
-                    val out = java.io.ByteArrayOutputStream()
-                    for (doc in snap.documents) {
-                        val cipher = doc.getString("ciphertext").orEmpty()
-                        val iv = doc.getString("iv").orEmpty()
-                        if (cipher.isNotBlank() && iv.isNotBlank()) {
-                            val slice = crypto.decryptBytes(cipher, iv, key) ?: return null
-                            out.write(slice)
+        getCachedMediaBytes(cacheKey, mediaDiskCacheDir)?.let { return@coroutineScope it }
+        inFlightMedia[cacheKey]?.let { existing ->
+            return@coroutineScope try { existing.await() } catch (_: Exception) { null }
+        }
+        val deferred = async(Dispatchers.IO) {
+            try {
+                var keys = buildCandidateKeys(
+                    chatId = chatId,
+                    chatRef = chatRef,
+                    livePeerPublicKey = livePeerPublicKey,
+                    memberPeerPublicKey = memberPeerPublicKey
+                )
+                val result = when {
+                    message.mediaCipher.isNotBlank() && message.mediaIv.isNotBlank() -> {
+                        crypto.tryDecryptBytesWithKeys(message.mediaCipher, message.mediaIv, keys)
+                    }
+                    message.mediaChunkCount > 0L -> {
+                        val total = message.mediaChunkCount.toInt().coerceIn(1, MAX_MEDIA_CHUNKS)
+                        val chunksCol = db.collection("chats").document(chatId)
+                            .collection("messages").document(message.id)
+                            .collection("chunks")
+                        // Parallel chunk fetch + parallel AES-GCM decrypt for 3x–6x faster load
+                        val fetchedDocs = (0 until total).map { idx ->
+                            async(Dispatchers.IO) {
+                                try {
+                                    idx to chunksCol.document("c_$idx").get().await()
+                                } catch (_: Exception) {
+                                    idx to null
+                                }
+                            }
+                        }.awaitAll()
+
+                        val allDocs = if (fetchedDocs.all { it.second != null && it.second!!.exists() }) {
+                            fetchedDocs.sortedBy { it.first }.mapNotNull { it.second }
+                        } else {
+                            chunksCol.orderBy("chunkIndex", Query.Direction.ASCENDING)
+                                .get().await().documents
+                        }
+
+                        var slices = allDocs.map { doc ->
+                            async(Dispatchers.Default) {
+                                val cipher = doc.getString("ciphertext").orEmpty()
+                                val iv = doc.getString("iv").orEmpty()
+                                if (cipher.isNotBlank() && iv.isNotBlank()) {
+                                    crypto.tryDecryptBytesWithKeys(cipher, iv, keys)
+                                } else null
+                            }
+                        }.awaitAll()
+
+                        // One-shot server key refresh if decryption fails on a direct chat
+                        if (slices.any { it == null } &&
+                            ((chatRef?.chatType == "DIRECT") || chatId.startsWith("dm_"))
+                        ) {
+                            val peerUid = chatRef?.peerUid?.takeIf { it.isNotBlank() }
+                                ?: message.senderId.takeIf { it.isNotBlank() && it != auth.currentUser?.uid }.orEmpty()
+                            if (peerUid.isNotBlank()) {
+                                val serverKey = try {
+                                    db.collection("publicProfiles").document(peerUid)
+                                        .get(com.google.firebase.firestore.Source.SERVER).await()
+                                        .getString("publicKey").orEmpty()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                                if (serverKey.isNotBlank()) {
+                                    keys = buildCandidateKeys(
+                                        chatId = chatId,
+                                        chatRef = chatRef,
+                                        livePeerPublicKey = serverKey,
+                                        memberPeerPublicKey = memberPeerPublicKey
+                                    )
+                                    slices = allDocs.map { doc ->
+                                        async(Dispatchers.Default) {
+                                            val cipher = doc.getString("ciphertext").orEmpty()
+                                            val iv = doc.getString("iv").orEmpty()
+                                            if (cipher.isNotBlank() && iv.isNotBlank()) {
+                                                crypto.tryDecryptBytesWithKeys(cipher, iv, keys)
+                                            } else null
+                                        }
+                                    }.awaitAll()
+                                }
+                            }
+                        }
+
+                        if (slices.any { it == null }) {
+                            null
+                        } else {
+                            val totalBytes = slices.sumOf { it?.size ?: 0 }
+                            val merged = ByteArray(totalBytes)
+                            var offset = 0
+                            for (slice in slices) {
+                                if (slice != null) {
+                                    System.arraycopy(slice, 0, merged, offset, slice.size)
+                                    offset += slice.size
+                                }
+                            }
+                            merged.takeIf { it.isNotEmpty() }
                         }
                     }
-                    out.toByteArray().takeIf { it.isNotEmpty() }
+                    else -> null
                 }
-                else -> null
+                if (result != null && result.isNotEmpty()) {
+                    cacheMediaBytes(cacheKey, result, mediaDiskCacheDir)
+                }
+                result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
-            if (result != null && result.isNotEmpty()) {
-                cacheMediaBytes(cacheKey, result)
-            }
-            result
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
+        }
+        inFlightMedia[cacheKey] = deferred
+        try {
+            deferred.await()
+        } finally {
+            inFlightMedia.remove(cacheKey, deferred)
         }
     }
 
-    suspend fun loadStatusImageBytes(status: StatusUpdate): ByteArray? {
+    suspend fun loadStatusImageBytes(status: StatusUpdate): ByteArray? = coroutineScope {
         val cacheKey = "status_${status.id}"
-        getCachedMediaBytes(cacheKey)?.let { return it }
-        return try {
-            val result = when {
-                status.imageData.isNotBlank() -> {
-                    Base64.decode(status.imageData, Base64.NO_WRAP)
-                }
-                status.imageChunkCount > 0L -> {
-                    val snap = db.collection("statuses").document(status.id)
-                        .collection("chunks")
-                        .orderBy("chunkIndex", Query.Direction.ASCENDING)
-                        .get().await()
-                    val out = java.io.ByteArrayOutputStream()
-                    for (doc in snap.documents) {
-                        val data = doc.getString("data").orEmpty()
-                        if (data.isNotBlank()) {
-                            out.write(Base64.decode(data, Base64.NO_WRAP))
-                        }
+        getCachedMediaBytes(cacheKey, mediaDiskCacheDir)?.let { return@coroutineScope it }
+        inFlightMedia[cacheKey]?.let { existing ->
+            return@coroutineScope try { existing.await() } catch (_: Exception) { null }
+        }
+        val deferred = async(Dispatchers.IO) {
+            try {
+                val result = when {
+                    status.imageData.isNotBlank() -> {
+                        Base64.decode(status.imageData, Base64.NO_WRAP)
                     }
-                    out.toByteArray().takeIf { it.isNotEmpty() }
+                    status.imageChunkCount > 0L -> {
+                        val total = status.imageChunkCount.toInt().coerceIn(1, MAX_MEDIA_CHUNKS)
+                        val chunksCol = db.collection("statuses").document(status.id).collection("chunks")
+                        val fetchedDocs = (0 until total).map { idx ->
+                            async(Dispatchers.IO) {
+                                try {
+                                    idx to chunksCol.document("c_$idx").get().await()
+                                } catch (_: Exception) {
+                                    idx to null
+                                }
+                            }
+                        }.awaitAll()
+                        val allDocs = if (fetchedDocs.all { it.second != null && it.second!!.exists() }) {
+                            fetchedDocs.sortedBy { it.first }.mapNotNull { it.second }
+                        } else {
+                            chunksCol.orderBy("chunkIndex", Query.Direction.ASCENDING)
+                                .get().await().documents
+                        }
+                        val decodedSlices = allDocs.map { doc ->
+                            async(Dispatchers.Default) {
+                                val data = doc.getString("data").orEmpty()
+                                if (data.isNotBlank()) Base64.decode(data, Base64.NO_WRAP) else null
+                            }
+                        }.awaitAll()
+                        val totalBytes = decodedSlices.sumOf { it?.size ?: 0 }
+                        val merged = ByteArray(totalBytes)
+                        var offset = 0
+                        for (slice in decodedSlices) {
+                            if (slice != null) {
+                                System.arraycopy(slice, 0, merged, offset, slice.size)
+                                offset += slice.size
+                            }
+                        }
+                        merged.takeIf { it.isNotEmpty() }
+                    }
+                    else -> null
                 }
-                else -> null
+                if (result != null && result.isNotEmpty()) {
+                    cacheMediaBytes(cacheKey, result, mediaDiskCacheDir)
+                }
+                result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
-            if (result != null && result.isNotEmpty()) {
-                cacheMediaBytes(cacheKey, result)
-            }
-            result
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
+        }
+        inFlightMedia[cacheKey] = deferred
+        try {
+            deferred.await()
+        } finally {
+            inFlightMedia.remove(cacheKey, deferred)
         }
     }
 
@@ -1609,6 +2070,16 @@ class BaatCheetRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             db.collection("calls").document(callId).set(payload).await()
+            val callRecipients = participants.filter { it != uid }
+            if (callRecipients.isNotEmpty()) {
+                PushRelayClient.notifyCallStarted(
+                    callId = callId,
+                    chatId = chatId,
+                    recipientUids = callRecipients,
+                    callerName = me.displayName.ifBlank { "Incoming caller" },
+                    callType = callType
+                )
+            }
             Result.success(
                 CallLog(
                     id = callId,
@@ -1762,16 +2233,12 @@ class BaatCheetRepository(
                     .get()
                     .await()
                 val msgs = snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                val key = resolveKeyForChatRef(ref)
+                val keys = buildCandidateKeys(chatId = ref.chatId, chatRef = ref)
                 val matched = withContext(Dispatchers.Default) {
                     msgs.mapNotNull { msg ->
                         if (msg.deletedForAll || (msg.viewOnce && !msg.deletedForAll)) return@mapNotNull null
-                        val plain = try {
-                            crypto.decryptText(msg.ciphertext, msg.iv, key)
-                        } catch (_: Exception) {
-                            ""
-                        }
-                        if (plain.isBlank()) return@mapNotNull null
+                        val plain = crypto.decryptTextWithKeys(msg.ciphertext, msg.iv, keys)
+                        if (plain.isBlank() || plain == E2eeCryptoManager.UNDECRYPTABLE_PLACEHOLDER) return@mapNotNull null
                         if (plain.lowercase().contains(needle) || msg.senderName.lowercase().contains(needle)) {
                             MessageSearchHit(
                                 chatId = ref.chatId,
@@ -1797,8 +2264,48 @@ class BaatCheetRepository(
         return hits.sortedByDescending { it.createdAt ?: Timestamp(0, 0) }.take(25)
     }
 
+    private suspend fun ensureGroupKeyLoaded(chatId: String, currentUserId: String): SecretKey? {
+        crypto.getCachedGroupKey(chatId)?.let { return it }
+        return try {
+            val memberSnap = db.collection("chats").document(chatId)
+                .collection("members").document(currentUserId).get().await()
+            val wrapped = memberSnap.getString("wrappedKey").orEmpty()
+            if (wrapped.isNotBlank()) {
+                crypto.unwrapGroupKey(wrapped, chatId)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildCandidateKeys(
+        chatId: String,
+        chatRef: ChatRef?,
+        livePeerPublicKey: String = "",
+        memberPeerPublicKey: String = ""
+    ): List<SecretKey> {
+        val isDirect = (chatRef?.chatType == "DIRECT") || chatId.startsWith("dm_")
+        return if (isDirect) {
+            crypto.deriveDirectCandidateKeys(
+                peerPublicKeys = listOf(
+                    livePeerPublicKey,
+                    memberPeerPublicKey,
+                    chatRef?.peerPublicKey.orEmpty()
+                ),
+                chatId = chatId
+            )
+        } else {
+            val keys = mutableListOf<SecretKey>()
+            crypto.getCachedGroupKey(chatId)?.let { keys.add(it) }
+            keys.add(crypto.deriveFallbackKey(chatId))
+            keys
+        }
+    }
+
     private fun resolveKeyForChatRef(ref: ChatRef): SecretKey {
-        return if (ref.chatType == "DIRECT") {
+        return if (ref.chatType == "DIRECT" || ref.chatId.startsWith("dm_")) {
             crypto.deriveDirectKey(ref.peerPublicKey, ref.chatId)
         } else {
             crypto.getCachedGroupKey(ref.chatId) ?: crypto.deriveFallbackKey(ref.chatId)
@@ -1887,6 +2394,57 @@ class BaatCheetRepository(
         }
     }
 
+    // ---- 8. Live Push Relay Config (appConfig/push — owner-write only, HTTPS URL only) ----
+
+    fun observePushRelayConfig(userId: String): Flow<PushRelayConfig> = flow {
+        val path = "appConfig/push"
+        emitAll(
+            db.collection("appConfig").document("push")
+                .snapshots()
+                .map { snap ->
+                    if (!snap.exists()) {
+                        PushRelayConfig()
+                    } else {
+                        PushRelayConfig(
+                            workerUrl = snap.getString("workerUrl").orEmpty().trim(),
+                            enabled = snap.getBoolean("enabled") ?: false
+                        )
+                    }
+                }
+                .catch { error ->
+                    logFlowError(error, OperationType.GET, path, userId)
+                    emit(PushRelayConfig())
+                }
+        )
+    }
+
+    suspend fun savePushRelayConfig(workerUrl: String, enabled: Boolean): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            val trimmed = workerUrl.trim().trimEnd('/').take(300)
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("https://")) {
+                return Result.failure(IllegalArgumentException("Worker URL must start with https://"))
+            }
+            if (enabled && trimmed.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Enter your Cloudflare Worker URL first"))
+            }
+            val payload = mapOf(
+                "workerUrl" to trimmed,
+                "enabled" to enabled,
+                "updatedByUid" to uid,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("appConfig").document("push").set(payload).await()
+            PushRelayClient.updateConfig(trimmed, enabled)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "appConfig/push")
+            Result.failure(e)
+        }
+    }
+
     companion object {
         const val MAX_AVATAR_URL_CHARS = 95_000
         const val INLINE_MEDIA_MAX_BYTES = 520_000
@@ -1894,23 +2452,73 @@ class BaatCheetRepository(
         const val MAX_MEDIA_CHUNKS = 32 // ~16 MB original uncompressed
         private val USERNAME_REGEX = Regex("^[a-z0-9_]{3,24}$")
 
+        private const val MAX_DISK_MEDIA_CACHE_BYTES = 120L * 1024L * 1024L
+        private val inFlightMedia = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<ByteArray?>>()
         private val mediaCacheLock = Any()
-        private val mediaCache = object : LinkedHashMap<String, ByteArray>(12, 0.75f, true) {
+        private val mediaCache = object : LinkedHashMap<String, ByteArray>(20, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
-                return size > 10
+                return size > 18
             }
         }
 
-        private fun cacheMediaBytes(key: String, bytes: ByteArray) {
+        private fun safeDiskFile(dir: java.io.File, key: String): java.io.File {
+            if (!dir.exists()) dir.mkdirs()
+            val safe = key.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(120)
+            return java.io.File(dir, "$safe.bin")
+        }
+
+        private fun cacheMediaBytes(key: String, bytes: ByteArray, diskDir: java.io.File? = null) {
             synchronized(mediaCacheLock) { mediaCache[key] = bytes }
+            if (diskDir != null && bytes.isNotEmpty()) {
+                try {
+                    val file = safeDiskFile(diskDir, key)
+                    file.writeBytes(bytes)
+                    trimDiskCache(diskDir)
+                } catch (_: Exception) {
+                }
+            }
         }
 
-        private fun getCachedMediaBytes(key: String): ByteArray? {
-            return synchronized(mediaCacheLock) { mediaCache[key] }
+        private fun getCachedMediaBytes(key: String, diskDir: java.io.File? = null): ByteArray? {
+            synchronized(mediaCacheLock) { mediaCache[key] }?.let { return it }
+            if (diskDir != null) {
+                try {
+                    val file = safeDiskFile(diskDir, key)
+                    if (file.exists() && file.length() > 0L) {
+                        val bytes = file.readBytes()
+                        file.setLastModified(System.currentTimeMillis())
+                        synchronized(mediaCacheLock) { mediaCache[key] = bytes }
+                        return bytes
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            return null
         }
 
-        private fun evictMediaBytes(key: String) {
+        private fun evictMediaBytes(key: String, diskDir: java.io.File? = null) {
             synchronized(mediaCacheLock) { mediaCache.remove(key) }
+            if (diskDir != null) {
+                try {
+                    val file = safeDiskFile(diskDir, key)
+                    if (file.exists()) file.delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        private fun trimDiskCache(diskDir: java.io.File) {
+            try {
+                val files = diskDir.listFiles() ?: return
+                var total = files.sumOf { it.length() }
+                if (total <= MAX_DISK_MEDIA_CACHE_BYTES) return
+                for (f in files.sortedBy { it.lastModified() }) {
+                    if (total <= (MAX_DISK_MEDIA_CACHE_BYTES * 0.75).toLong()) break
+                    val sz = f.length()
+                    if (f.delete()) total -= sz
+                }
+            } catch (_: Exception) {
+            }
         }
 
         fun normalizeUsername(raw: String): String =
@@ -1943,3 +2551,8 @@ class BaatCheetRepository(
         }
     }
 }
+
+data class PushRelayConfig(
+    val workerUrl: String = "",
+    val enabled: Boolean = false
+)

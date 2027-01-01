@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.firebase.BaatCheetRepository
 import com.example.data.model.PublicProfile
+import com.example.ui.components.ProfilePhotoPreview
 import com.example.ui.components.UserAvatar
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -90,7 +91,8 @@ fun NewChatScreen(
     onClearSearch: () -> Unit,
     onBack: () -> Unit,
     onStartDirectChat: (PublicProfile) -> Unit,
-    onCreateGroup: (title: String, description: String, members: List<PublicProfile>) -> Unit
+    onCreateGroup: (title: String, description: String, members: List<PublicProfile>) -> Unit,
+    onViewProfilePhoto: (ProfilePhotoPreview) -> Unit = {}
 ) {
     val context = LocalContext.current
     BackHandler {
@@ -342,12 +344,27 @@ fun NewChatScreen(
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        UserAvatar(
-                            name = found.displayName,
-                            photoUrl = found.photoUrl,
-                            size = 48.dp,
-                            online = found.online
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable {
+                                    onViewProfilePhoto(
+                                        ProfilePhotoPreview(
+                                            name = found.displayName,
+                                            photoUrl = found.photoUrl,
+                                            uid = found.uid,
+                                            subtitle = found.username.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                        )
+                                    )
+                                }
+                        ) {
+                            UserAvatar(
+                                name = found.displayName,
+                                photoUrl = found.photoUrl,
+                                size = 48.dp,
+                                online = found.online
+                            )
+                        }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -517,12 +534,27 @@ fun NewChatScreen(
                                 .testTag("contact_row_${user.uid}"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            UserAvatar(
-                                name = user.displayName,
-                                photoUrl = user.photoUrl,
-                                size = 48.dp,
-                                online = user.online
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        onViewProfilePhoto(
+                                            ProfilePhotoPreview(
+                                                name = user.displayName,
+                                                photoUrl = user.photoUrl,
+                                                uid = user.uid,
+                                                subtitle = user.username.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                            )
+                                        )
+                                    }
+                            ) {
+                                UserAvatar(
+                                    name = user.displayName,
+                                    photoUrl = user.photoUrl,
+                                    size = 48.dp,
+                                    online = user.online
+                                )
+                            }
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(

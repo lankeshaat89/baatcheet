@@ -50,6 +50,8 @@ import kotlinx.coroutines.withContext
 import com.example.ui.theme.LockAmber
 import com.example.ui.theme.ReadTickBlue
 import com.example.ui.theme.ReadTickBlueLight
+import com.example.ui.theme.StatusRingBlue
+import com.example.ui.theme.StatusRingBlueBright
 import com.google.firebase.Timestamp
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -68,7 +70,30 @@ private val AvatarPalette = listOf(
     Color(0xFFE11D48)
 )
 
-private val AvatarBitmapCache = LruCache<String, ImageBitmap>(40)
+private val WHITESPACE_REGEX = Regex("\\s+")
+private val AvatarBitmapCache = LruCache<String, ImageBitmap>(48)
+
+private fun fastAvatarCacheKey(photoUrl: String): String {
+    val len = photoUrl.length
+    if (len <= 128) return photoUrl
+    val mid = len / 2
+    return "$len:${photoUrl.substring(0, 32)}:${photoUrl.substring(mid - 8, mid + 8)}:${photoUrl.substring(len - 24)}"
+}
+
+private fun decodeAvatarSampled(b64: String, targetPx: Int): ImageBitmap? {
+    val bytes = Base64.decode(b64, Base64.DEFAULT)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while (bounds.outWidth / sample > targetPx * 2 && bounds.outHeight / sample > targetPx * 2) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.RGB_565
+    }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+}
 
 @Composable
 fun UserAvatar(
@@ -78,19 +103,36 @@ fun UserAvatar(
     isGroup: Boolean = false,
     online: Boolean = false,
     statusRing: Boolean = false,
+    statusRingBlue: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val bgColor = AvatarPalette[abs(name.hashCode()) % AvatarPalette.size]
-    val initials = name.trim()
-        .split(Regex("\\s+"))
-        .filter { it.isNotEmpty() }
-        .take(2)
-        .joinToString("") { it.first().uppercaseChar().toString() }
-        .ifEmpty { "B" }
+    val bgColor = remember(name) { AvatarPalette[abs(name.hashCode()) % AvatarPalette.size] }
+    val initials = remember(name) {
+        name.trim()
+            .split(WHITESPACE_REGEX)
+            .filter { it.isNotEmpty() }
+            .take(2)
+            .joinToString("") { it.first().uppercaseChar().toString() }
+            .ifEmpty { "B" }
+    }
 
     Box(modifier = modifier.size(size)) {
-        val ringModifier = if (statusRing) {
-            Modifier
+        val ringModifier = when {
+            statusRing && statusRingBlue -> Modifier
+                .fillMaxSize()
+                .border(
+                    width = 3.dp,
+                    brush = Brush.linearGradient(
+                        listOf(
+                            StatusRingBlue,
+                            StatusRingBlueBright,
+                            StatusRingBlue
+                        )
+                    ),
+                    shape = CircleShape
+                )
+                .padding(3.dp)
+            statusRing -> Modifier
                 .fillMaxSize()
                 .border(
                     width = 2.5.dp,
@@ -104,8 +146,7 @@ fun UserAvatar(
                     shape = CircleShape
                 )
                 .padding(3.dp)
-        } else {
-            Modifier.fillMaxSize()
+            else -> Modifier.fillMaxSize()
         }
 
         Box(
@@ -116,12 +157,11 @@ fun UserAvatar(
         ) {
             if (photoUrl.isNotBlank() && !isGroup) {
                 val isDataUri = photoUrl.startsWith("data:image/")
-                val cacheKey = remember(photoUrl) {
-                    if (isDataUri) "${photoUrl.length}_${photoUrl.hashCode()}" else ""
-                }
+                val cacheKey = if (isDataUri) fastAvatarCacheKey(photoUrl) else ""
+                val targetPx = (size.value * 3f).toInt().coerceIn(96, 320)
                 val decodedDataBitmap by produceState<ImageBitmap?>(
                     initialValue = if (isDataUri) AvatarBitmapCache.get(cacheKey) else null,
-                    key1 = photoUrl
+                    key1 = cacheKey
                 ) {
                     if (!isDataUri) {
                         value = null
@@ -135,8 +175,7 @@ fun UserAvatar(
                         try {
                             val b64 = photoUrl.substringAfter("base64,", "")
                             if (b64.isNotEmpty()) {
-                                val bytes = Base64.decode(b64, Base64.DEFAULT)
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                decodeAvatarSampled(b64, targetPx)
                                     ?.also { AvatarBitmapCache.put(cacheKey, it) }
                             } else null
                         } catch (_: Exception) {
@@ -256,6 +295,10 @@ fun E2eeBannerPill(
     }
 }
 
+private val TIME_FORMAT = ThreadLocal.withInitial { SimpleDateFormat("h:mm a", Locale.getDefault()) }
+private val DATE_FORMAT = ThreadLocal.withInitial { SimpleDateFormat("MMM d", Locale.getDefault()) }
+private val DATE_TIME_FORMAT = ThreadLocal.withInitial { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
+
 fun formatChatTime(timestamp: Timestamp?): String {
     if (timestamp == null) return ""
     val date = timestamp.toDate()
@@ -264,23 +307,23 @@ fun formatChatTime(timestamp: Timestamp?): String {
     return when {
         now.get(Calendar.YEAR) == cal.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) == cal.get(Calendar.DAY_OF_YEAR) ->
-            SimpleDateFormat("h:mm a", Locale.getDefault()).format(date)
+            TIME_FORMAT.get()?.format(date).orEmpty()
         now.get(Calendar.YEAR) == cal.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) - cal.get(Calendar.DAY_OF_YEAR) == 1 ->
             "Yesterday"
-        else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(date)
+        else -> DATE_FORMAT.get()?.format(date).orEmpty()
     }
 }
 
 fun formatMessageTime(timestamp: Timestamp?): String {
     if (timestamp == null) return "Now"
-    return SimpleDateFormat("h:mm a", Locale.getDefault()).format(timestamp.toDate())
+    return TIME_FORMAT.get()?.format(timestamp.toDate()).orEmpty()
 }
 
 fun formatViewedDateTime(timestamp: Timestamp?): String {
     if (timestamp == null) return "Just now"
     val date = timestamp.toDate()
-    val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(date)
+    val timeStr = TIME_FORMAT.get()?.format(date).orEmpty()
     val now = Calendar.getInstance()
     val cal = Calendar.getInstance().apply { time = date }
     return when {
@@ -290,7 +333,7 @@ fun formatViewedDateTime(timestamp: Timestamp?): String {
         now.get(Calendar.YEAR) == cal.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) - cal.get(Calendar.DAY_OF_YEAR) == 1 ->
             "Yesterday, $timeStr"
-        else -> SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(date)
+        else -> DATE_TIME_FORMAT.get()?.format(date).orEmpty()
     }
 }
 
@@ -340,7 +383,7 @@ fun compressImageUri(context: Context, uri: Uri, maxDimension: Int = 720): ByteA
 fun compressAvatarUriToDataUrl(
     context: Context,
     uri: Uri,
-    sizePx: Int = 256
+    sizePx: Int = 384
 ): String? {
     return try {
         val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
@@ -380,14 +423,14 @@ fun compressAvatarUriToDataUrl(
                 .also { if (it !== square) square.recycle() }
         } else square
 
-        var quality = 80
+        var quality = 86
         var b64: String
         do {
             val out = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
             b64 = "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
             quality -= 10
-        } while (b64.length > 90_000 && quality >= 30)
+        } while (b64.length > 90_000 && quality >= 28)
 
         scaled.recycle()
         b64.takeIf { it.length <= 95_000 }

@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.data.firebase.BaatCheetRepository
+import com.example.data.firebase.PushRelayConfig
 import com.example.data.model.AppUpdateConfig
 import com.example.data.model.CallLog
 import com.example.data.model.CallSignal
@@ -22,6 +23,7 @@ import com.example.data.model.StatusUpdate
 import com.example.data.model.StatusViewer
 import com.example.data.model.UiState
 import com.example.data.model.UsernameAvailability
+import com.example.data.notifications.PushRelayClient
 import com.example.data.preferences.AppPreferences
 import com.example.data.preferences.ToneLockManager
 import com.google.firebase.auth.FirebaseUser
@@ -30,6 +32,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -38,10 +41,14 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -85,6 +92,11 @@ class BaatCheetViewModel(
     private val _profileReady = MutableStateFlow(false)
     val profileReady: StateFlow<Boolean> = _profileReady.asStateFlow()
 
+    private val _profileSyncError = MutableStateFlow<String?>(null)
+    val profileSyncError: StateFlow<String?> = _profileSyncError.asStateFlow()
+
+    private val _groupKeyRevision = MutableStateFlow(0)
+
     private val _usernameAvailability = MutableStateFlow<UsernameAvailability>(UsernameAvailability.Idle)
     val usernameAvailability: StateFlow<UsernameAvailability> = _usernameAvailability.asStateFlow()
 
@@ -117,7 +129,59 @@ class BaatCheetViewModel(
     private var lastSyncedLocationLabel: String? = null
     private var lastSyncedLocationChatId: String? = null
 
-    val chatRefs: StateFlow<UiState<List<DecryptedChatRef>>> = repository.observeChatRefs(currentUserId)
+    private val _liveProfiles = MutableStateFlow<Map<String, PublicProfile>>(emptyMap())
+    val liveProfiles: StateFlow<Map<String, PublicProfile>> = _liveProfiles.asStateFlow()
+    private val peerProfileJobs = mutableMapOf<String, Job>()
+
+    private fun ensureLiveProfiles(uids: Collection<String>) {
+        val candidates = uids
+            .asSequence()
+            .filter { it.isNotBlank() && it != currentUserId }
+            .distinct()
+            .take(MAX_LIVE_PEER_LISTENERS)
+            .toList()
+        for (uid in candidates) {
+            if (peerProfileJobs.containsKey(uid)) continue
+            if (peerProfileJobs.size >= MAX_LIVE_PEER_LISTENERS) break
+            peerProfileJobs[uid] = viewModelScope.launch {
+                repository.observePublicProfile(uid)
+                    .catch { error -> unwrapOrThrow(error, "observePeerProfile($uid)") }
+                    .collect { profile ->
+                        if (profile != null) {
+                            _liveProfiles.update { current ->
+                                val prev = current[uid]
+                                if (prev != null &&
+                                    prev.displayName == profile.displayName &&
+                                    prev.username == profile.username &&
+                                    prev.photoUrl == profile.photoUrl &&
+                                    prev.publicKey == profile.publicKey &&
+                                    prev.online == profile.online &&
+                                    prev.about == profile.about &&
+                                    prev.locationLabel == profile.locationLabel
+                                ) {
+                                    current
+                                } else {
+                                    current + (uid to profile)
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    fun observePeerProfileLive(userId: String): Flow<PublicProfile?> {
+        if (userId.isBlank()) return flowOf(null)
+        if (userId == currentUserId) return publicProfile
+        ensureLiveProfiles(listOf(userId))
+        return combine(
+            _liveProfiles.map { it[userId] }.distinctUntilChanged(),
+            repository.observePublicProfile(userId)
+                .catch { error -> unwrapOrThrow(error, "observePeerProfileLive($userId)"); emit(null) }
+        ) { cached, live -> live ?: cached }
+    }
+
+    private val rawChatRefs: StateFlow<UiState<List<DecryptedChatRef>>> = repository.observeChatRefs(currentUserId)
         .map<List<DecryptedChatRef>, UiState<List<DecryptedChatRef>>> { UiState.Success(it) }
         .catch { error ->
             val root = unwrapOrThrow(error, "observeChatRefs")
@@ -125,8 +189,42 @@ class BaatCheetViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
 
+    val chatRefs: StateFlow<UiState<List<DecryptedChatRef>>> = combine(rawChatRefs, _liveProfiles, _groupKeyRevision) { state, profiles, _ ->
+        if (state !is UiState.Success) state
+        else UiState.Success(
+            state.data.map { item ->
+                val ref = item.ref
+                if (ref.chatType == "DIRECT" && ref.peerUid.isNotBlank()) {
+                    val live = profiles[ref.peerUid]
+                    if (live != null) {
+                        val updatedRef = ref.copy(
+                            title = live.displayName.ifBlank { ref.title },
+                            photoUrl = live.photoUrl,
+                            peerPublicKey = live.publicKey.ifBlank { ref.peerPublicKey }
+                        )
+                        val updatedPreview = if (
+                            live.publicKey.isNotBlank() &&
+                            (live.publicKey != ref.peerPublicKey ||
+                                item.previewText == com.example.data.crypto.E2eeCryptoManager.UNDECRYPTABLE_PLACEHOLDER)
+                        ) {
+                            repository.decryptChatRefPreview(updatedRef, livePeerPublicKey = live.publicKey)
+                        } else {
+                            item.previewText
+                        }
+                        item.copy(ref = updatedRef, previewText = updatedPreview)
+                    } else if (item.previewText == com.example.data.crypto.E2eeCryptoManager.UNDECRYPTABLE_PLACEHOLDER) {
+                        item.copy(previewText = repository.decryptChatRefPreview(ref))
+                    } else item
+                } else if (item.previewText == com.example.data.crypto.E2eeCryptoManager.UNDECRYPTABLE_PLACEHOLDER) {
+                    item.copy(previewText = repository.decryptChatRefPreview(ref))
+                } else item
+            }
+        )
+    }.flowOn(kotlinx.coroutines.Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
+
     private val _selectedStatusIdForViewers = MutableStateFlow<String?>(null)
-    val selectedStatusViewers: StateFlow<UiState<List<StatusViewer>>> = _selectedStatusIdForViewers
+    private val rawSelectedStatusViewers: StateFlow<UiState<List<StatusViewer>>> = _selectedStatusIdForViewers
         .flatMapLatest { statusId ->
             if (statusId.isNullOrBlank()) {
                 flowOf(UiState.Success(emptyList()))
@@ -141,11 +239,27 @@ class BaatCheetViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
 
+    val selectedStatusViewers: StateFlow<UiState<List<StatusViewer>>> =
+        combine(rawSelectedStatusViewers, _liveProfiles, publicProfile) { state, profiles, me ->
+            if (state !is UiState.Success) state
+            else UiState.Success(
+                state.data.map { viewer ->
+                    val live = if (viewer.uid == currentUserId) me else profiles[viewer.uid]
+                    if (live != null) {
+                        viewer.copy(
+                            displayName = live.displayName.ifBlank { viewer.displayName },
+                            photoUrl = live.photoUrl
+                        )
+                    } else viewer
+                }
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
+
     fun observeViewersForStatus(statusId: String?) {
         _selectedStatusIdForViewers.value = statusId
     }
 
-    val statuses: StateFlow<UiState<List<StatusUpdate>>> = repository.observeStatuses(currentUserId)
+    private val rawStatuses: StateFlow<UiState<List<StatusUpdate>>> = repository.observeStatuses(currentUserId)
         .map<List<StatusUpdate>, UiState<List<StatusUpdate>>> { UiState.Success(it) }
         .catch { error ->
             val root = unwrapOrThrow(error, "observeStatuses")
@@ -153,7 +267,24 @@ class BaatCheetViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
 
-    val calls: StateFlow<UiState<List<CallLog>>> = repository.observeCalls(currentUserId)
+    val statuses: StateFlow<UiState<List<StatusUpdate>>> =
+        combine(rawStatuses, _liveProfiles, publicProfile) { state, profiles, me ->
+            if (state !is UiState.Success) state
+            else UiState.Success(
+                state.data.map { st ->
+                    val live = if (st.authorUid == currentUserId) me else profiles[st.authorUid]
+                    if (live != null) {
+                        st.copy(
+                            authorName = live.displayName.ifBlank { st.authorName },
+                            authorPhotoUrl = live.photoUrl
+                        )
+                    } else st
+                }
+            )
+        }.flowOn(kotlinx.coroutines.Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
+
+    private val rawCalls: StateFlow<UiState<List<CallLog>>> = repository.observeCalls(currentUserId)
         .map<List<CallLog>, UiState<List<CallLog>>> { UiState.Success(it) }
         .catch { error ->
             val root = unwrapOrThrow(error, "observeCalls")
@@ -161,8 +292,33 @@ class BaatCheetViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
 
+    val calls: StateFlow<UiState<List<CallLog>>> =
+        combine(rawCalls, _liveProfiles, publicProfile) { state, profiles, me ->
+            if (state !is UiState.Success) state
+            else UiState.Success(
+                state.data.map { call ->
+                    val callerLive = if (call.callerUid == currentUserId) me else profiles[call.callerUid]
+                    val peerUid = call.participantUids.firstOrNull { it != currentUserId }
+                    val peerLive = peerUid?.let { profiles[it] }
+                    val isDirectCall = call.participantUids.size <= 2 && peerLive != null
+                    call.copy(
+                        callerName = callerLive?.displayName?.ifBlank { call.callerName } ?: call.callerName,
+                        callerPhotoUrl = callerLive?.photoUrl ?: call.callerPhotoUrl,
+                        chatTitle = if (isDirectCall) peerLive!!.displayName.ifBlank { call.chatTitle } else call.chatTitle
+                    )
+                }
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
+
     private val _selectedChatId = MutableStateFlow<String?>(null)
     val selectedChatId: StateFlow<String?> = _selectedChatId.asStateFlow()
+
+    private val rawSelectedChatRef: StateFlow<ChatRef?> = combine(_selectedChatId, rawChatRefs) { chatId, state ->
+        if (chatId == null || state !is UiState.Success) null
+        else state.data.firstOrNull { it.ref.chatId == chatId }?.ref
+    }.distinctUntilChanged { a, b ->
+        a?.chatId == b?.chatId && a?.peerPublicKey == b?.peerPublicKey && a?.chatType == b?.chatType
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), null)
 
     val selectedChatRef: StateFlow<ChatRef?> = combine(_selectedChatId, chatRefs) { chatId, state ->
         if (chatId == null || state !is UiState.Success) null
@@ -177,19 +333,77 @@ class BaatCheetViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), null)
 
-    val selectedChatMembers: StateFlow<List<ChatMember>> = _selectedChatId
+    private val rawSelectedChatMembers: StateFlow<List<ChatMember>> = _selectedChatId
         .flatMapLatest { chatId ->
             if (chatId.isNullOrBlank()) flowOf(emptyList())
-            else repository.observeChatMembers(chatId, currentUserId)
+            else repository.observeChatMembers(
+                chatId = chatId,
+                currentUserId = currentUserId,
+                onGroupKeyUnwrapped = { _groupKeyRevision.update { it + 1 } }
+            )
                 .catch { error -> unwrapOrThrow(error, "observeChatMembers"); emit(emptyList()) }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
+    val selectedChatMembers: StateFlow<List<ChatMember>> =
+        combine(rawSelectedChatMembers, _liveProfiles, publicProfile) { members, profiles, me ->
+            members.map { member ->
+                val live = if (member.uid == currentUserId) me else profiles[member.uid]
+                if (live != null) {
+                    member.copy(
+                        displayName = live.displayName.ifBlank { member.displayName },
+                        photoUrl = live.photoUrl,
+                        publicKey = live.publicKey.ifBlank { member.publicKey },
+                        locationLabel = member.locationLabel.ifBlank { live.locationLabel }
+                    )
+                } else member
+            }
+        }.flowOn(kotlinx.coroutines.Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
+
+    private val selectedMessageKeyContext = combine(
+        _selectedChatId,
+        rawSelectedChatRef,
+        _liveProfiles,
+        rawSelectedChatMembers,
+        _groupKeyRevision
+    ) { chatId, ref, profiles, members, rev ->
+        val peerUid = ref?.peerUid?.takeIf { it.isNotBlank() }
+            ?: if (chatId?.startsWith("dm_") == true) {
+                members.firstOrNull { it.uid.isNotBlank() && it.uid != currentUserId }?.uid.orEmpty()
+            } else ""
+        val livePeerKey = if (peerUid.isNotBlank()) profiles[peerUid]?.publicKey.orEmpty() else ""
+        val memberPeerKey = if (peerUid.isNotBlank()) {
+            members.firstOrNull { it.uid == peerUid }?.publicKey.orEmpty()
+        } else ""
+        MessageDecryptContext(
+            chatId = chatId,
+            ref = ref,
+            livePeerPublicKey = livePeerKey,
+            memberPeerPublicKey = memberPeerKey,
+            groupKeyRevision = rev
+        )
+    }.distinctUntilChanged { a, b ->
+        a.chatId == b.chatId &&
+            a.ref?.peerPublicKey == b.ref?.peerPublicKey &&
+            a.ref?.chatType == b.ref?.chatType &&
+            a.livePeerPublicKey == b.livePeerPublicKey &&
+            a.memberPeerPublicKey == b.memberPeerPublicKey &&
+            a.groupKeyRevision == b.groupKeyRevision
+    }
+
     val selectedChatMessages: StateFlow<UiState<List<DecryptedMessage>>> =
-        combine(_selectedChatId, selectedChatRef) { id, ref -> id to ref }
-            .flatMapLatest { (chatId, ref) ->
+        selectedMessageKeyContext
+            .flatMapLatest { ctx ->
+                val chatId = ctx.chatId
                 if (chatId.isNullOrBlank()) flowOf(UiState.Success(emptyList()))
-                else repository.observeMessages(chatId, ref, currentUserId)
+                else repository.observeMessages(
+                    chatId = chatId,
+                    chatRef = ctx.ref,
+                    currentUserId = currentUserId,
+                    livePeerPublicKey = ctx.livePeerPublicKey,
+                    memberPeerPublicKey = ctx.memberPeerPublicKey
+                )
                     .map<List<DecryptedMessage>, UiState<List<DecryptedMessage>>> { UiState.Success(it) }
                     .catch { error ->
                         val root = unwrapOrThrow(error, "observeMessages")
@@ -202,9 +416,11 @@ class BaatCheetViewModel(
     val activeCall: StateFlow<CallLog?> = _activeCall.asStateFlow()
 
     val activeCallSignals: StateFlow<List<CallSignal>> = _activeCall
-        .flatMapLatest { call ->
-            if (call == null || call.id.isBlank()) flowOf(emptyList())
-            else repository.observeCallSignals(call.id, currentUserId)
+        .map { it?.id.orEmpty() }
+        .distinctUntilChanged()
+        .flatMapLatest { callId ->
+            if (callId.isBlank()) flowOf(emptyList())
+            else repository.observeCallSignals(callId, currentUserId)
                 .catch { error -> unwrapOrThrow(error, "observeCallSignals"); emit(emptyList()) }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
@@ -219,9 +435,11 @@ class BaatCheetViewModel(
     init {
         viewModelScope.launch {
             _activeCall
-                .flatMapLatest { call ->
-                    if (call == null || call.id.isBlank()) flowOf(null)
-                    else repository.observeCall(call.id, currentUserId)
+                .map { it?.id.orEmpty() }
+                .distinctUntilChanged()
+                .flatMapLatest { callId ->
+                    if (callId.isBlank()) flowOf(null)
+                    else repository.observeCall(callId, currentUserId)
                 }
                 .collect { live ->
                     val current = _activeCall.value ?: return@collect
@@ -245,28 +463,80 @@ class BaatCheetViewModel(
                     }
                 }
         }
+        // Automatically attach real-time publicProfile listeners for all active contacts, members, statuses, viewers & calls
+        viewModelScope.launch {
+            combine(
+                rawChatRefs,
+                rawSelectedChatMembers,
+                rawStatuses,
+                rawCalls,
+                rawSelectedStatusViewers
+            ) { chats, members, stState, callState, viewerState ->
+                buildSet {
+                    (chats as? UiState.Success)?.data?.forEach {
+                        if (it.ref.peerUid.isNotBlank()) add(it.ref.peerUid)
+                    }
+                    members.forEach { if (it.uid.isNotBlank()) add(it.uid) }
+                    (stState as? UiState.Success)?.data?.forEach {
+                        if (it.authorUid.isNotBlank()) add(it.authorUid)
+                    }
+                    (callState as? UiState.Success)?.data?.forEach { c ->
+                        if (c.callerUid.isNotBlank()) add(c.callerUid)
+                        c.participantUids.forEach { if (it.isNotBlank()) add(it) }
+                    }
+                    (viewerState as? UiState.Success)?.data?.forEach {
+                        if (it.uid.isNotBlank()) add(it.uid)
+                    }
+                }
+            }.collect { uids ->
+                ensureLiveProfiles(uids)
+            }
+        }
     }
 
     init {
+        retryProfileSync()
+    }
+
+    fun retryProfileSync() {
         viewModelScope.launch {
-            val result = repository.ensureUserProfiles(currentUser)
-            result.onSuccess { priv ->
-                if (!priv.toneLocked) {
-                    repository.lockNotificationToneInCloud(
-                        ToneLockManager.GLOBAL_TONE_KEY,
-                        ToneLockManager.GLOBAL_TONE_TITLE,
-                        "android.resource://raw/baatcheet_global_tone"
+            _profileSyncError.value = null
+            try {
+                val result = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                    repository.ensureUserProfiles(
+                        user = currentUser,
+                        onKeyRestored = { _groupKeyRevision.update { it + 1 } }
                     )
                 }
-                preferences.syncLockedToneFromCloud(
-                    ToneLockManager.GLOBAL_TONE_KEY,
-                    ToneLockManager.GLOBAL_TONE_TITLE,
-                    "android.resource://raw/baatcheet_global_tone"
-                )
-            }.onFailure { err ->
-                _toastEvents.tryEmit(err.localizedMessage ?: "Profile sync issue")
+                if (result == null) {
+                    _profileSyncError.value = "Slow internet connection — tap Retry to continue."
+                } else {
+                    result.onSuccess { priv ->
+                        if (!priv.toneLocked) {
+                            repository.lockNotificationToneInCloud(
+                                ToneLockManager.GLOBAL_TONE_KEY,
+                                ToneLockManager.GLOBAL_TONE_TITLE,
+                                "android.resource://raw/baatcheet_global_tone"
+                            )
+                        }
+                        preferences.syncLockedToneFromCloud(
+                            ToneLockManager.GLOBAL_TONE_KEY,
+                            ToneLockManager.GLOBAL_TONE_TITLE,
+                            "android.resource://raw/baatcheet_global_tone"
+                        )
+                    }.onFailure { err ->
+                        val msg = err.localizedMessage ?: "Profile sync issue"
+                        _profileSyncError.value = msg
+                        _toastEvents.tryEmit(msg)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _profileSyncError.value = e.localizedMessage ?: "Could not connect to server"
+            } finally {
+                _profileReady.value = true
             }
-            _profileReady.value = true
         }
     }
 
@@ -528,9 +798,24 @@ class BaatCheetViewModel(
         viewOnce: Boolean = false
     ) {
         val chatId = _selectedChatId.value ?: return
-        val ref = selectedChatRef.value ?: ChatRef(chatId = chatId, chatType = "GROUP", title = "Chat")
+        val isDm = chatId.startsWith("dm_")
+        val ref = selectedChatRef.value ?: ChatRef(
+            chatId = chatId,
+            chatType = if (isDm) "DIRECT" else "GROUP",
+            peerUid = if (isDm) {
+                selectedChatMembers.value.firstOrNull { it.uid != currentUserId }?.uid.orEmpty()
+            } else "",
+            title = "Chat"
+        )
         val me = currentPublicProfileFallback()
         val memberUids = selectedChatMembers.value.map { it.uid }
+        val peerUid = ref.peerUid.ifBlank {
+            if (isDm) memberUids.firstOrNull { it.isNotBlank() && it != currentUserId }.orEmpty() else ""
+        }
+        val livePeerKey = if (peerUid.isNotBlank()) _liveProfiles.value[peerUid]?.publicKey.orEmpty() else ""
+        val memberPeerKey = if (peerUid.isNotBlank()) {
+            selectedChatMembers.value.firstOrNull { it.uid == peerUid }?.publicKey.orEmpty()
+        } else ""
         viewModelScope.launch {
             repository.sendEncryptedMessage(
                 chatId = chatId,
@@ -543,7 +828,9 @@ class BaatCheetViewModel(
                 replyToId = replyToId,
                 replyToPlainText = replyToPlainText,
                 memberUids = memberUids,
-                viewOnce = viewOnce
+                viewOnce = viewOnce,
+                livePeerPublicKey = livePeerKey,
+                memberPeerPublicKey = memberPeerKey
             ).onFailure {
                 _toastEvents.tryEmit(it.localizedMessage ?: "Message failed to send")
             }
@@ -686,7 +973,22 @@ class BaatCheetViewModel(
 
     suspend fun loadMessageMedia(message: com.example.data.model.ChatMessage): ByteArray? {
         val chatId = _selectedChatId.value ?: return null
-        return repository.loadMessageMediaBytes(chatId, selectedChatRef.value, message)
+        val ref = selectedChatRef.value
+        val peerUid = ref?.peerUid?.takeIf { it.isNotBlank() }
+            ?: if (chatId.startsWith("dm_")) {
+                selectedChatMembers.value.firstOrNull { it.uid != currentUserId }?.uid.orEmpty()
+            } else ""
+        val livePeerKey = if (peerUid.isNotBlank()) _liveProfiles.value[peerUid]?.publicKey.orEmpty() else ""
+        val memberPeerKey = if (peerUid.isNotBlank()) {
+            selectedChatMembers.value.firstOrNull { it.uid == peerUid }?.publicKey.orEmpty()
+        } else ""
+        return repository.loadMessageMediaBytes(
+            chatId = chatId,
+            chatRef = ref,
+            message = message,
+            livePeerPublicKey = livePeerKey,
+            memberPeerPublicKey = memberPeerKey
+        )
     }
 
     suspend fun loadStatusImage(status: StatusUpdate): ByteArray? {
@@ -739,6 +1041,9 @@ class BaatCheetViewModel(
     ) {
         viewModelScope.launch {
             repository.sendCallSignal(callId, participantUids, signalType, fields)
+                .onFailure { err ->
+                    Log.w(TAG, "Failed to send WebRTC signal ($signalType): ${err.message}")
+                }
         }
     }
 
@@ -822,6 +1127,10 @@ class BaatCheetViewModel(
         }
     }
 
+    suspend fun fetchLatestPublicProfile(userId: String): PublicProfile? {
+        return repository.fetchPublicProfile(userId)
+    }
+
     val isAppOwner: Boolean
         get() = currentUser.email.equals(OWNER_EMAIL, ignoreCase = true) && currentUser.isEmailVerified
 
@@ -875,18 +1184,70 @@ class BaatCheetViewModel(
         }
     }
 
+    val pushRelayConfig: StateFlow<PushRelayConfig> = repository.observePushRelayConfig(currentUserId)
+        .onEach { cfg -> PushRelayClient.updateConfig(cfg.workerUrl, cfg.enabled) }
+        .catch { error -> unwrapOrThrow(error, "observePushRelayConfig"); emit(PushRelayConfig()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, PushRelayConfig())
+
+    private val _isSavingPushRelay = MutableStateFlow(false)
+    val isSavingPushRelay: StateFlow<Boolean> = _isSavingPushRelay.asStateFlow()
+
+    fun savePushRelayConfig(workerUrl: String, enabled: Boolean) {
+        if (_isSavingPushRelay.value) return
+        viewModelScope.launch {
+            _isSavingPushRelay.value = true
+            repository.savePushRelayConfig(workerUrl, enabled)
+                .onSuccess {
+                    _toastEvents.tryEmit(
+                        if (enabled) "Instant FCM Push Relay enabled for all users!"
+                        else "Push Relay disabled."
+                    )
+                }
+                .onFailure { err ->
+                    _toastEvents.tryEmit(err.localizedMessage ?: "Failed to save Push Relay URL")
+                }
+            _isSavingPushRelay.value = false
+        }
+    }
+
+    fun testPushRelay(workerUrl: String) {
+        if (_isSavingPushRelay.value) return
+        viewModelScope.launch {
+            _isSavingPushRelay.value = true
+            val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                PushRelayClient.testHealth(workerUrl)
+            }
+            _isSavingPushRelay.value = false
+            res.onSuccess { configured ->
+                if (configured) {
+                    _toastEvents.tryEmit("Worker is LIVE and Firebase secret is configured!")
+                } else {
+                    _toastEvents.tryEmit("Worker responded, but FIREBASE_SERVICE_ACCOUNT secret is missing.")
+                }
+            }.onFailure { err ->
+                _toastEvents.tryEmit("Test failed: ${err.localizedMessage ?: "Unreachable"}")
+            }
+        }
+    }
+
     suspend fun goOfflineBeforeSignOut() {
         repository.setOnlinePresence(false)
     }
 
     private fun currentPublicProfileFallback(): PublicProfile {
-        return publicProfile.value ?: PublicProfile(
+        val existing = publicProfile.value
+        if (existing != null) {
+            return if (existing.publicKey.isNotBlank()) existing
+            else existing.copy(publicKey = repository.getMyPublicKeyBase64())
+        }
+        return PublicProfile(
             uid = currentUserId,
             displayName = currentUser.displayName?.takeIf { it.isNotBlank() }
                 ?: currentUser.email?.substringBefore("@")
                 ?: "BaatCheet User",
             displayNameLower = (currentUser.displayName ?: "user").lowercase(),
-            photoUrl = currentUser.photoUrl?.toString().orEmpty()
+            photoUrl = currentUser.photoUrl?.toString().orEmpty(),
+            publicKey = repository.getMyPublicKeyBase64()
         )
     }
 
@@ -900,9 +1261,24 @@ class BaatCheetViewModel(
         return root
     }
 
+    override fun onCleared() {
+        peerProfileJobs.values.forEach { it.cancel() }
+        peerProfileJobs.clear()
+        super.onCleared()
+    }
+
     private companion object {
         const val TAG = "BaatCheetVM"
         const val STOP_TIMEOUT = 5000L
+        const val MAX_LIVE_PEER_LISTENERS = 60
         const val OWNER_EMAIL = "lankeshaat89@gmail.com"
     }
 }
+
+private data class MessageDecryptContext(
+    val chatId: String?,
+    val ref: ChatRef?,
+    val livePeerPublicKey: String,
+    val memberPeerPublicKey: String,
+    val groupKeyRevision: Int
+)

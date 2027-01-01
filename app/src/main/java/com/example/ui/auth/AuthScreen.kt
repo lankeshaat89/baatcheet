@@ -199,7 +199,8 @@ fun signOutFromBaatCheet(
             } catch (e: Exception) {
                 Log.w("Auth", "Failed to clear credential state: ${e.message}")
             } finally {
-                com.example.data.notifications.BaatCheetNotifyService.stop(context)
+                com.example.data.notifications.BaatCheetMessagingService.clearTokenOnSignOut(context)
+                com.example.data.notifications.BackgroundAlertsPrefs.stopAllAndReset(context)
                 Firebase.auth.signOut()
                 onSignOutComplete()
             }

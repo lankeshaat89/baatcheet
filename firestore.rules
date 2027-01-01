@@ -310,6 +310,42 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ---- 2b. Owner-only encrypted E2EE key backup (restores keys after clear data / reinstall / new phone) ----
+    match /users/{userId}/private/e2eeKey {
+      allow get: if isOwner(userId);
+      allow list: if false;
+
+      allow create, update: if isOwner(userId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().keys().hasAll(['uid', 'publicKey', 'wrappedPrivateKey', 'iv', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'publicKey', 'wrappedPrivateKey', 'iv', 'previousKeys', 'updatedAt']) &&
+        incoming().uid is string && incoming().uid.size() >= 1 && incoming().uid.size() <= 128 &&
+        incoming().publicKey is string && incoming().publicKey.size() >= 1 && incoming().publicKey.size() <= 1024 &&
+        incoming().wrappedPrivateKey is string && incoming().wrappedPrivateKey.size() >= 1 && incoming().wrappedPrivateKey.size() <= 4096 &&
+        incoming().iv is string && incoming().iv.size() >= 1 && incoming().iv.size() <= 128 &&
+        (!('previousKeys' in incoming()) || (incoming().previousKeys is list && incoming().previousKeys.size() <= 8)) &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      allow delete: if isOwner(userId);
+    }
+
+    // ---- 2c. Owner-only FCM push token (readable by Admin SDK / Cloud Functions only) ----
+    match /users/{userId}/private/fcm {
+      allow get: if isOwner(userId);
+      allow list: if false;
+
+      allow create, update: if isOwner(userId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().keys().hasAll(['uid', 'token', 'platform', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'token', 'platform', 'updatedAt']) &&
+        incoming().uid is string && incoming().uid.size() >= 1 && incoming().uid.size() <= 128 &&
+        incoming().token is string && incoming().token.size() >= 1 && incoming().token.size() <= 512 &&
+        incoming().platform == 'android' &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      allow delete: if isOwner(userId);
+    }
+
     // ---- 3. User-scoped Chat Inbox References (supports unlimited members per chat) ----
     match /users/{userId}/chatRefs/{chatId} {
       allow get: if isOwner(userId) && isValidId(chatId);
@@ -586,6 +622,24 @@ service cloud.firestore {
         isValidAppConfig(incoming());
 
       allow delete: if false;
+    }
+
+    // ---- 8. Live Push Relay Endpoint Config (owner-write only, HTTPS URL only, zero secrets) ----
+    match /appConfig/push {
+      allow get: if isSignedIn();
+      allow list: if false;
+
+      allow create, update: if isAppOwner() &&
+        incoming().keys().hasAll(['workerUrl', 'enabled', 'updatedByUid', 'updatedAt']) &&
+        incoming().keys().hasOnly(['workerUrl', 'enabled', 'updatedByUid', 'updatedAt']) &&
+        incoming().workerUrl is string &&
+        incoming().workerUrl.size() <= 300 &&
+        (incoming().workerUrl == '' || incoming().workerUrl.matches('^https://.+')) &&
+        incoming().enabled is bool &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+      allow delete: if isAppOwner();
     }
   }
 }

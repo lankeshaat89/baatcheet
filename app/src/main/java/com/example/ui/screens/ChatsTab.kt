@@ -86,13 +86,17 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.firebase.BaatCheetRepository
+import com.example.data.model.AppUpdateConfig
 import com.example.data.model.DecryptedChatRef
 import com.example.data.model.LockedToneState
 import com.example.data.model.MessageSearchHit
+import androidx.compose.runtime.mutableIntStateOf
 import com.example.data.model.PublicProfile
+import com.example.data.model.StatusUpdate
 import com.example.data.model.UiState
 import com.example.ui.components.AppApkShareHelper
 import com.example.ui.components.MessageStatusTicks
+import com.example.ui.components.ProfilePhotoPreview
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatByteSize
 import com.example.ui.components.formatChatTime
@@ -129,7 +133,14 @@ fun ChatsTab(
     onTogglePin: (String, Boolean) -> Unit,
     onToggleMute: (String, Boolean) -> Unit,
     onDeleteChat: (String) -> Unit,
-    onToneLockClick: () -> Unit
+    onToneLockClick: () -> Unit,
+    appUpdateConfig: AppUpdateConfig? = null,
+    onViewProfilePhoto: (ProfilePhotoPreview) -> Unit = {},
+    statusesState: UiState<List<StatusUpdate>> = UiState.Success(emptyList()),
+    onLoadStatusImage: suspend (StatusUpdate) -> ByteArray? = { null },
+    onMarkStatusViewed: (String) -> Unit = {},
+    onDeleteStatus: (String) -> Unit = {},
+    onFetchLatestProfile: (suspend (String) -> PublicProfile?)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -139,7 +150,25 @@ fun ChatsTab(
     var isSharingApk by remember { mutableStateOf(false) }
     var chatActionTarget by remember { mutableStateOf<DecryptedChatRef?>(null) }
     var pendingDeleteChat by remember { mutableStateOf<DecryptedChatRef?>(null) }
+    var viewingStatusQueue by remember { mutableStateOf<List<StatusUpdate>>(emptyList()) }
+    var viewingStatusIndex by remember { mutableIntStateOf(0) }
     val apkSizeBytes = remember(context) { AppApkShareHelper.getInstalledApkSizeBytes(context) }
+
+    val activeStatusesByUid = remember(statusesState) {
+        val nowMs = System.currentTimeMillis()
+        (statusesState as? UiState.Success)?.data
+            ?.filter { st -> st.expiresAt == null || st.expiresAt.toDate().time > nowMs }
+            ?.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+            ?.groupBy { it.authorUid }
+            .orEmpty()
+    }
+
+    fun openStatusesForPeer(statuses: List<StatusUpdate>) {
+        if (statuses.isEmpty()) return
+        viewingStatusQueue = statuses
+        viewingStatusIndex = 0
+        onMarkStatusViewed(statuses.first().id)
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -413,13 +442,29 @@ fun ChatsTab(
                             searchedUser?.let { user ->
                                 item(key = "found_global_user_${user.uid}") {
                                     SearchSectionHeader(title = "Username Match")
+                                    val userStatuses = activeStatusesByUid[user.uid].orEmpty()
                                     ContactSearchRow(
                                         profile = user,
                                         subtitle = user.username.takeIf { it.isNotBlank() }?.let { "@$it • Tap to start encrypted chat" }
                                             ?: "Tap to start encrypted chat",
+                                        hasStatus = userStatuses.isNotEmpty(),
                                         onClick = {
                                             query = ""
                                             onStartDirectChat(user)
+                                        },
+                                        onAvatarClick = {
+                                            if (userStatuses.isNotEmpty()) {
+                                                openStatusesForPeer(userStatuses)
+                                            } else {
+                                                onViewProfilePhoto(
+                                                    ProfilePhotoPreview(
+                                                        name = user.displayName,
+                                                        photoUrl = user.photoUrl,
+                                                        uid = user.uid,
+                                                        subtitle = user.username.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                                    )
+                                                )
+                                            }
                                         }
                                     )
                                 }
@@ -442,12 +487,31 @@ fun ChatsTab(
                                     SearchSectionHeader(title = "Chats (${filtered.size})")
                                 }
                                 items(filtered, key = { "chat_${it.ref.chatId}" }) { item ->
+                                    val peerStatuses = if (item.ref.chatType == "DIRECT") {
+                                        activeStatusesByUid[item.ref.peerUid].orEmpty()
+                                    } else emptyList()
                                     ChatRow(
                                         item = item,
                                         currentUserId = currentUserId,
+                                        hasActiveStatus = peerStatuses.isNotEmpty(),
                                         onClick = { onOpenChat(item.ref.chatId) },
                                         onLongClick = { chatActionTarget = item },
-                                        onTogglePin = { onTogglePin(item.ref.chatId, !item.ref.pinned) }
+                                        onTogglePin = { onTogglePin(item.ref.chatId, !item.ref.pinned) },
+                                        onAvatarClick = {
+                                            if (peerStatuses.isNotEmpty()) {
+                                                openStatusesForPeer(peerStatuses)
+                                            } else {
+                                                onViewProfilePhoto(
+                                                    ProfilePhotoPreview(
+                                                        name = item.ref.title,
+                                                        photoUrl = item.ref.photoUrl,
+                                                        uid = if (item.ref.chatType == "DIRECT") item.ref.peerUid else "",
+                                                        subtitle = if (item.ref.chatType == "GROUP") "${item.ref.memberCount} members" else "",
+                                                        isGroup = item.ref.chatType == "GROUP"
+                                                    )
+                                                )
+                                            }
+                                        }
                                     )
                                     HorizontalDivider(
                                         color = MaterialTheme.colorScheme.outlineVariant,
@@ -462,11 +526,27 @@ fun ChatsTab(
                                     SearchSectionHeader(title = "Contacts (${matchedContacts.size})")
                                 }
                                 items(matchedContacts, key = { "contact_${it.uid}" }) { contact ->
+                                    val contactStatuses = activeStatusesByUid[contact.uid].orEmpty()
                                     ContactSearchRow(
                                         profile = contact,
                                         subtitle = contact.username.takeIf { it.isNotBlank() }?.let { "@$it" }
                                             ?: "Direct encrypted contact",
-                                        onClick = { onStartDirectChat(contact) }
+                                        hasStatus = contactStatuses.isNotEmpty(),
+                                        onClick = { onStartDirectChat(contact) },
+                                        onAvatarClick = {
+                                            if (contactStatuses.isNotEmpty()) {
+                                                openStatusesForPeer(contactStatuses)
+                                            } else {
+                                                onViewProfilePhoto(
+                                                    ProfilePhotoPreview(
+                                                        name = contact.displayName,
+                                                        photoUrl = contact.photoUrl,
+                                                        uid = contact.uid,
+                                                        subtitle = contact.username.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                                    )
+                                                )
+                                            }
+                                        }
                                     )
                                 }
                             }
@@ -562,13 +642,36 @@ fun ChatsTab(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 92.dp)
                         ) {
-                            items(filtered, key = { it.ref.chatId }) { item ->
+                            items(
+                                items = filtered,
+                                key = { it.ref.chatId },
+                                contentType = { it.ref.chatType }
+                            ) { item ->
+                                val peerStatuses = if (item.ref.chatType == "DIRECT") {
+                                    activeStatusesByUid[item.ref.peerUid].orEmpty()
+                                } else emptyList()
                                 ChatRow(
                                     item = item,
                                     currentUserId = currentUserId,
+                                    hasActiveStatus = peerStatuses.isNotEmpty(),
                                     onClick = { onOpenChat(item.ref.chatId) },
                                     onLongClick = { chatActionTarget = item },
-                                    onTogglePin = { onTogglePin(item.ref.chatId, !item.ref.pinned) }
+                                    onTogglePin = { onTogglePin(item.ref.chatId, !item.ref.pinned) },
+                                    onAvatarClick = {
+                                        if (peerStatuses.isNotEmpty()) {
+                                            openStatusesForPeer(peerStatuses)
+                                        } else {
+                                            onViewProfilePhoto(
+                                                ProfilePhotoPreview(
+                                                    name = item.ref.title,
+                                                    photoUrl = item.ref.photoUrl,
+                                                    uid = if (item.ref.chatType == "DIRECT") item.ref.peerUid else "",
+                                                    subtitle = if (item.ref.chatType == "GROUP") "${item.ref.memberCount} members" else "",
+                                                    isGroup = item.ref.chatType == "GROUP"
+                                                )
+                                            )
+                                        }
+                                    }
                                 )
                                 HorizontalDivider(
                                     color = MaterialTheme.colorScheme.outlineVariant,
@@ -649,12 +752,27 @@ fun ChatsTab(
                         )
                     }
                 }
+                val hasNewerRemote = AppApkShareHelper.isRemoteUpdateNewer(appUpdateConfig)
+                if (hasNewerRemote && appUpdateConfig != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Latest v${appUpdateConfig.latestVersionName} release link will be included automatically so your friend gets all newest features.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
                 Button(
                     onClick = {
                         if (!isSharingApk) {
                             scope.launch {
                                 isSharingApk = true
-                                AppApkShareHelper.shareApk(context, myUsername)
+                                AppApkShareHelper.shareApk(context, myUsername, appUpdateConfig)
                                 isSharingApk = false
                                 showReferSheet = false
                             }
@@ -677,12 +795,12 @@ fun ChatsTab(
                         Icon(Icons.Filled.SendToMobile, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(if (isSharingApk) "Preparing APK..." else "Send BaatCheet.apk file")
+                    Text(if (isSharingApk) "Preparing APK..." else "Send ${AppApkShareHelper.getShareableFileName()}")
                 }
                 OutlinedButton(
                     onClick = {
                         showReferSheet = false
-                        AppApkShareHelper.shareInviteText(context, myUsername)
+                        AppApkShareHelper.shareInviteText(context, myUsername, appUpdateConfig)
                     },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -693,8 +811,13 @@ fun ChatsTab(
                     Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        if (myUsername.isNotBlank()) "Share invite with @$myUsername"
-                        else "Share invite message"
+                        when {
+                            hasNewerRemote && appUpdateConfig != null ->
+                                "Share latest v${appUpdateConfig.latestVersionName} link"
+                            myUsername.isNotBlank() ->
+                                "Share invite with @$myUsername"
+                            else -> "Share invite message"
+                        }
                     )
                 }
             }
@@ -841,6 +964,38 @@ fun ChatsTab(
             }
         )
     }
+
+    val currentStatus = viewingStatusQueue.getOrNull(viewingStatusIndex)
+    if (currentStatus != null) {
+        val isMine = currentStatus.authorUid == currentUserId
+        StatusViewerDialog(
+            status = currentStatus,
+            isMine = isMine,
+            paused = false,
+            onLoadStatusImage = onLoadStatusImage,
+            onOpenViewers = {},
+            onDismiss = {
+                viewingStatusQueue = emptyList()
+                viewingStatusIndex = 0
+            },
+            onFinished = {
+                val nextIndex = viewingStatusIndex + 1
+                if (nextIndex < viewingStatusQueue.size) {
+                    viewingStatusIndex = nextIndex
+                    onMarkStatusViewed(viewingStatusQueue[nextIndex].id)
+                } else {
+                    viewingStatusQueue = emptyList()
+                    viewingStatusIndex = 0
+                }
+            },
+            onDelete = {
+                onDeleteStatus(currentStatus.id)
+                viewingStatusQueue = emptyList()
+                viewingStatusIndex = 0
+            },
+            onFetchLatestProfile = onFetchLatestProfile
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -848,9 +1003,11 @@ fun ChatsTab(
 private fun ChatRow(
     item: DecryptedChatRef,
     currentUserId: String,
+    hasActiveStatus: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onTogglePin: () -> Unit
+    onTogglePin: () -> Unit,
+    onAvatarClick: () -> Unit
 ) {
     val ref = item.ref
     val isUnread = ref.unreadCount > 0L
@@ -867,12 +1024,24 @@ private fun ChatRow(
             .testTag("chat_row_${ref.chatId}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        UserAvatar(
-            name = ref.title,
-            photoUrl = ref.photoUrl,
-            size = 52.dp,
-            isGroup = ref.chatType == "GROUP"
-        )
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(
+                    onClick = onAvatarClick,
+                    onClickLabel = if (hasActiveStatus) "View status" else "View profile photo"
+                )
+                .testTag(if (hasActiveStatus) "chat_avatar_status_${ref.chatId}" else "chat_avatar_${ref.chatId}")
+        ) {
+            UserAvatar(
+                name = ref.title,
+                photoUrl = ref.photoUrl,
+                size = 54.dp,
+                isGroup = ref.chatType == "GROUP",
+                statusRing = hasActiveStatus && ref.chatType == "DIRECT",
+                statusRingBlue = hasActiveStatus && ref.chatType == "DIRECT"
+            )
+        }
         Spacer(modifier = Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(
@@ -1113,7 +1282,9 @@ private fun SearchSectionHeader(title: String) {
 private fun ContactSearchRow(
     profile: PublicProfile,
     subtitle: String,
-    onClick: () -> Unit
+    hasStatus: Boolean = false,
+    onClick: () -> Unit,
+    onAvatarClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -1123,11 +1294,22 @@ private fun ContactSearchRow(
             .testTag("search_contact_row_${profile.uid}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        UserAvatar(
-            name = profile.displayName,
-            photoUrl = profile.photoUrl,
-            size = 44.dp
-        )
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(
+                    onClick = onAvatarClick,
+                    onClickLabel = if (hasStatus) "View status" else "View profile photo"
+                )
+        ) {
+            UserAvatar(
+                name = profile.displayName,
+                photoUrl = profile.photoUrl,
+                size = 46.dp,
+                statusRing = hasStatus,
+                statusRingBlue = hasStatus
+            )
+        }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(

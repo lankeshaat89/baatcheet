@@ -134,12 +134,16 @@ fun CallScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var permissionsResolved by remember(call.id) {
+        mutableStateOf(hasMicPermission && (!isVideoCall || hasCameraPermission))
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         hasCameraPermission = results[Manifest.permission.CAMERA] ?: hasCameraPermission
         hasMicPermission = results[Manifest.permission.RECORD_AUDIO] ?: hasMicPermission
+        permissionsResolved = true
     }
 
     val callManager = remember(call.id) {
@@ -179,11 +183,16 @@ fun CallScreen(
             if (!hasMicPermission) add(Manifest.permission.RECORD_AUDIO)
             if (isVideoCall && !hasCameraPermission) add(Manifest.permission.CAMERA)
         }
-        if (perms.isNotEmpty()) permissionLauncher.launch(perms.toTypedArray())
+        if (perms.isNotEmpty()) {
+            permissionLauncher.launch(perms.toTypedArray())
+        } else {
+            permissionsResolved = true
+        }
     }
 
-    // Start (or finish starting camera capture once permissions arrive)
-    LaunchedEffect(call.id, hasMicPermission, hasCameraPermission) {
+    // Start only after permission decision arrives so audio/video tracks are in the very first SDP offer/answer
+    LaunchedEffect(call.id, permissionsResolved, hasMicPermission, hasCameraPermission) {
+        if (!permissionsResolved) return@LaunchedEffect
         callManager.start(
             hasMicPermission = hasMicPermission,
             hasCameraPermission = hasCameraPermission,
@@ -196,12 +205,7 @@ fun CallScreen(
         callManager.handleIncomingSignals(signals, currentUserId)
     }
 
-    // Subtle outgoing ring tone only while waiting for callee to pick up
-    LaunchedEffect(call.id, call.status) {
-        if (isCaller && call.status == "RINGING") {
-            com.example.data.preferences.ToneLockManager.playGlobalToneOnce(context)
-        }
-    }
+    // Ringing tone is handled by notification/banner outside active call so it never fights WebRTC AudioFocus.
 
     // Accurate connected call duration timer
     val isEffectivelyConnected =
@@ -215,9 +219,9 @@ fun CallScreen(
         }
     }
 
-    // Show controls whenever not connected or reconnecting
-    LaunchedEffect(connectionState) {
-        if (connectionState != CallConnectionState.CONNECTED) {
+    // Show controls whenever not connected, reconnecting, or waiting for remote video
+    LaunchedEffect(connectionState, hasRemoteVideo) {
+        if (connectionState != CallConnectionState.CONNECTED || (isVideoCall && !hasRemoteVideo)) {
             controlsVisible = true
         }
     }
@@ -282,24 +286,35 @@ fun CallScreen(
 
         // Full-screen WebRTC Video Renderer
         if (isVideoCall) {
-            if (showRemoteFullScreen) {
-                WebRtcSurfaceView(
-                    eglContext = callManager.eglBase.eglBaseContext,
-                    isOverlay = false,
-                    mirror = false,
-                    onReady = { renderer -> callManager.attachRemoteRenderer(renderer) },
-                    onRelease = { renderer -> callManager.detachRemoteRenderer(renderer) },
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else if (showLocalFullScreen) {
-                WebRtcSurfaceView(
-                    eglContext = callManager.eglBase.eglBaseContext,
-                    isOverlay = false,
-                    mirror = isFrontCamera,
-                    onReady = { renderer -> callManager.attachLocalRenderer(renderer) },
-                    onRelease = { renderer -> callManager.detachLocalRenderer(renderer) },
-                    modifier = Modifier.fillMaxSize()
-                )
+            val eglContext = remember(callManager) { callManager.getEglBaseContextOrNull() }
+            if (eglContext != null && showRemoteFullScreen) {
+                androidx.compose.runtime.key("remote_full") {
+                    WebRtcSurfaceView(
+                        eglContext = eglContext,
+                        isOverlay = false,
+                        mirror = false,
+                        onReady = { renderer ->
+                            callManager.registerRenderer(renderer)
+                            callManager.attachRemoteRenderer(renderer)
+                        },
+                        onRelease = { renderer -> callManager.releaseRenderer(renderer) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            } else if (eglContext != null && showLocalFullScreen) {
+                androidx.compose.runtime.key("local_full") {
+                    WebRtcSurfaceView(
+                        eglContext = eglContext,
+                        isOverlay = false,
+                        mirror = isFrontCamera,
+                        onReady = { renderer ->
+                            callManager.registerRenderer(renderer)
+                            callManager.attachLocalRenderer(renderer)
+                        },
+                        onRelease = { renderer -> callManager.releaseRenderer(renderer) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
 
             if (showRemoteFullScreen || showLocalFullScreen) {
@@ -346,24 +361,36 @@ fun CallScreen(
                         .clickable { swapPipViews = !swapPipViews }
                         .testTag("pip_preview_card")
                 ) {
-                    if (swapPipViews) {
-                        WebRtcSurfaceView(
-                            eglContext = callManager.eglBase.eglBaseContext,
-                            isOverlay = true,
-                            mirror = false,
-                            onReady = { renderer -> callManager.attachRemoteRenderer(renderer) },
-                            onRelease = { renderer -> callManager.detachRemoteRenderer(renderer) },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        WebRtcSurfaceView(
-                            eglContext = callManager.eglBase.eglBaseContext,
-                            isOverlay = true,
-                            mirror = isFrontCamera,
-                            onReady = { renderer -> callManager.attachLocalRenderer(renderer) },
-                            onRelease = { renderer -> callManager.detachLocalRenderer(renderer) },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                    if (eglContext != null) {
+                        if (swapPipViews) {
+                            androidx.compose.runtime.key("remote_pip") {
+                                WebRtcSurfaceView(
+                                    eglContext = eglContext,
+                                    isOverlay = true,
+                                    mirror = false,
+                                    onReady = { renderer ->
+                                        callManager.registerRenderer(renderer)
+                                        callManager.attachRemoteRenderer(renderer)
+                                    },
+                                    onRelease = { renderer -> callManager.releaseRenderer(renderer) },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        } else {
+                            androidx.compose.runtime.key("local_pip") {
+                                WebRtcSurfaceView(
+                                    eglContext = eglContext,
+                                    isOverlay = true,
+                                    mirror = isFrontCamera,
+                                    onReady = { renderer ->
+                                        callManager.registerRenderer(renderer)
+                                        callManager.attachLocalRenderer(renderer)
+                                    },
+                                    onRelease = { renderer -> callManager.releaseRenderer(renderer) },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -740,9 +767,6 @@ private fun WebRtcSurfaceView(
             val r = rendererHolder[0]
             if (r != null) {
                 onRelease(r)
-                try {
-                    r.release()
-                } catch (_: Exception) {}
             }
             rendererHolder[0] = null
         }
@@ -750,19 +774,19 @@ private fun WebRtcSurfaceView(
     AndroidView(
         factory = { ctx ->
             SurfaceViewRenderer(ctx).apply {
-                init(eglContext, null)
-                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                setEnableHardwareScaler(true)
-                setMirror(mirror)
                 setZOrderMediaOverlay(isOverlay)
+                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                setEnableHardwareScaler(false)
+                setMirror(mirror)
+                try {
+                    init(eglContext, null)
+                } catch (_: Exception) {}
                 rendererHolder[0] = this
                 onReady(this)
             }
         },
         update = { renderer ->
             renderer.setMirror(mirror)
-            renderer.setZOrderMediaOverlay(isOverlay)
-            onReady(renderer)
         },
         modifier = modifier
     )

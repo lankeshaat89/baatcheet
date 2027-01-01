@@ -78,11 +78,15 @@ import com.example.BuildConfig
 import com.example.data.model.CallLog
 import com.example.data.model.PublicProfile
 import com.example.data.model.UiState
+import com.example.data.notifications.BaatCheetMessagingService
 import com.example.data.notifications.BaatCheetNotifyService
+import com.example.data.notifications.BackgroundAlertsPrefs
 import com.example.data.preferences.ToneLockManager
 import com.example.ui.auth.signOutFromBaatCheet
 import com.example.ui.components.ForceUpdateGateScreen
 import com.example.ui.components.OptionalUpdateBanner
+import com.example.ui.components.ProfilePhotoPreview
+import com.example.ui.components.ProfilePhotoViewerDialog
 import com.example.ui.components.PublishAppUpdateSheet
 import com.example.ui.components.UserAvatar
 import com.example.ui.screens.CallScreen
@@ -134,6 +138,7 @@ fun BaatCheetApp(
     val publicProfile by viewModel.publicProfile.collectAsStateWithLifecycle()
     val privateProfile by viewModel.privateProfile.collectAsStateWithLifecycle()
     val profileReady by viewModel.profileReady.collectAsStateWithLifecycle()
+    val profileSyncError by viewModel.profileSyncError.collectAsStateWithLifecycle()
     val usernameAvailability by viewModel.usernameAvailability.collectAsStateWithLifecycle()
     val claimingUsername by viewModel.claimingUsername.collectAsStateWithLifecycle()
     val usernameClaimError by viewModel.usernameClaimError.collectAsStateWithLifecycle()
@@ -150,7 +155,10 @@ fun BaatCheetApp(
     val lockedTone by viewModel.lockedTone.collectAsStateWithLifecycle()
     val appUpdateConfig by viewModel.appUpdateConfig.collectAsStateWithLifecycle()
     val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsStateWithLifecycle()
+    val pushRelayConfig by viewModel.pushRelayConfig.collectAsStateWithLifecycle()
+    val isSavingPushRelay by viewModel.isSavingPushRelay.collectAsStateWithLifecycle()
     var showOwnerPublishSheet by remember { mutableStateOf(false) }
+    var viewingProfilePhoto by remember { mutableStateOf<ProfilePhotoPreview?>(null) }
 
     val forceUpdateRequired = appUpdateConfig?.let { cfg ->
         BuildConfig.VERSION_CODE < cfg.minSupportedVersionCode ||
@@ -159,21 +167,39 @@ fun BaatCheetApp(
     val optionalUpdateAvailable = !forceUpdateRequired && appUpdateConfig?.let { cfg ->
         BuildConfig.VERSION_CODE < cfg.latestVersionCode
     } == true
+    var dismissedOptionalVersionCode by remember { mutableStateOf(-1) }
+    LaunchedEffect(appUpdateConfig?.latestVersionCode, appUpdateConfig?.latestVersionName) {
+        val cfg = appUpdateConfig ?: return@LaunchedEffect
+        if (cfg.latestVersionCode > BuildConfig.VERSION_CODE) {
+            val prefs = context.getSharedPreferences("baatcheet_updates", android.content.Context.MODE_PRIVATE)
+            val notifiedCode = prefs.getInt("last_notified_version_code", -1)
+            if (cfg.latestVersionCode > notifiedCode) {
+                prefs.edit().putInt("last_notified_version_code", cfg.latestVersionCode).apply()
+                ToneLockManager.postSystemAlertNotification(
+                    context = context,
+                    title = "BaatCheet v${cfg.latestVersionName} Update Available",
+                    body = cfg.releaseNotes.ifBlank { "Open BaatCheet Settings to update to the latest version." }
+                )
+            }
+        }
+    }
 
     val selectedChatRef by viewModel.selectedChatRef.collectAsStateWithLifecycle()
     val selectedChatRoom by viewModel.selectedChatRoom.collectAsStateWithLifecycle()
     val selectedChatMembers by viewModel.selectedChatMembers.collectAsStateWithLifecycle()
     val selectedChatMessages by viewModel.selectedChatMessages.collectAsStateWithLifecycle()
+    val liveProfiles by viewModel.liveProfiles.collectAsStateWithLifecycle()
     val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
     val activeCallSignals by viewModel.activeCallSignals.collectAsStateWithLifecycle()
     val incomingCall by viewModel.incomingCall.collectAsStateWithLifecycle()
 
-    val recentContacts = remember(chatsState, currentUserId) {
+    val recentContacts = remember(chatsState, liveProfiles, currentUserId) {
         (chatsState as? UiState.Success)?.data
             ?.filter { it.ref.chatType == "DIRECT" && it.ref.peerUid.isNotBlank() && it.ref.peerUid != currentUserId }
             ?.distinctBy { it.ref.peerUid }
             ?.map {
-                PublicProfile(
+                val live = liveProfiles[it.ref.peerUid]
+                live ?: PublicProfile(
                     id = it.ref.peerUid,
                     uid = it.ref.peerUid,
                     displayName = it.ref.title,
@@ -186,26 +212,34 @@ fun BaatCheetApp(
 
     var startNewChatInGroupMode by remember { mutableStateOf(false) }
 
-    // Request POST_NOTIFICATIONS once on Android 13+ and start background notification service after first frame settles
+    // Sync background alert preference and request POST_NOTIFICATIONS once on Android 13+
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val realtimeBgEnabled by BackgroundAlertsPrefs.realtimeEnabledFlow.collectAsStateWithLifecycle()
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
-        BaatCheetNotifyService.start(context)
+        val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+        BackgroundAlertsPrefs.applyCurrentMode(context, canStartForeground = started)
     }
     LaunchedEffect(currentUserId) {
+        BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(context)
         androidx.compose.runtime.withFrameNanos { }
         kotlinx.coroutines.delay(450L)
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             ToneLockManager.createAllLockedChannels(context)
+            BaatCheetMessagingService.syncCurrentToken(context)
         }
         val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         if (needsNotifPerm) {
             kotlinx.coroutines.delay(350L)
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         } else {
-            BaatCheetNotifyService.start(context)
+            val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+            BackgroundAlertsPrefs.applyCurrentMode(context, canStartForeground = started)
         }
     }
 
@@ -266,6 +300,7 @@ fun BaatCheetApp(
                 }
             }
             lastUnreadTotal = totalUnread
+            BackgroundAlertsPrefs.recordUnreadSnapshot(context, currentUserId, state.data.map { it.ref })
         }
     }
 
@@ -286,15 +321,76 @@ fun BaatCheetApp(
         (chatsState as? UiState.Success)?.data?.count { it.ref.unreadCount > 0L } ?: 0
     }
 
-    // Enforce unique @username onboarding before entering main messenger
+    // Never trap the user on an infinite startup spinner if network is slow or offline
     if (!profileReady || publicProfile == null) {
+        var startupTimedOut by remember(currentUserId) { mutableStateOf(false) }
+        LaunchedEffect(currentUserId, profileReady, publicProfile) {
+            startupTimedOut = false
+            if (publicProfile == null) {
+                kotlinx.coroutines.delay(8_000L)
+                if (publicProfile == null) {
+                    startupTimedOut = true
+                }
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background),
+                .background(MaterialTheme.colorScheme.background)
+                .padding(horizontal = 28.dp),
             contentAlignment = Alignment.Center
         ) {
-            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            if (profileSyncError != null || (profileReady && publicProfile == null) || startupTimedOut) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "Unable to connect right now",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        text = profileSyncError ?: "Please check your internet connection and try again.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            startupTimedOut = false
+                            viewModel.retryProfileSync()
+                        },
+                        modifier = Modifier.testTag("startup_retry_button")
+                    ) {
+                        Text("Retry")
+                    }
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            signOutFromBaatCheet(
+                                context = context,
+                                scope = scope,
+                                onBeforeSignOut = { viewModel.goOfflineBeforeSignOut() }
+                            )
+                        },
+                        modifier = Modifier.testTag("startup_sign_out_button")
+                    ) {
+                        Text("Sign out")
+                    }
+                }
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = "Opening BaatCheet...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
         return
     }
@@ -455,7 +551,14 @@ fun BaatCheetApp(
                                     launchSingleTop = true
                                     restoreState = true
                                 }
-                            }
+                            },
+                            appUpdateConfig = appUpdateConfig,
+                            onViewProfilePhoto = { preview -> viewingProfilePhoto = preview },
+                            statusesState = statusesState,
+                            onLoadStatusImage = { st -> viewModel.loadStatusImage(st) },
+                            onMarkStatusViewed = { id -> viewModel.markStatusViewed(id) },
+                            onDeleteStatus = { id -> viewModel.deleteStatus(id) },
+                            onFetchLatestProfile = { uid -> viewModel.fetchLatestPublicProfile(uid) }
                         )
                     }
 
@@ -484,7 +587,8 @@ fun BaatCheetApp(
                                         popUpTo(ROUTE_NEW_CHAT) { inclusive = true }
                                     }
                                 }
-                            }
+                            },
+                            onViewProfilePhoto = { preview -> viewingProfilePhoto = preview }
                         )
                     }
 
@@ -495,12 +599,28 @@ fun BaatCheetApp(
                                 viewModel.markIncomingMessagesRead(state.data)
                             }
                         }
+                        val peerUidForStatus = selectedChatRef?.peerUid.orEmpty()
+                        val peerStatuses = remember(statusesState, peerUidForStatus) {
+                            if (peerUidForStatus.isBlank()) {
+                                emptyList()
+                            } else {
+                                val nowMs = System.currentTimeMillis()
+                                (statusesState as? UiState.Success)?.data
+                                    ?.filter { st ->
+                                        st.authorUid == peerUidForStatus &&
+                                            (st.expiresAt == null || st.expiresAt.toDate().time > nowMs)
+                                    }
+                                    ?.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                                    .orEmpty()
+                            }
+                        }
                         ChatRoomScreen(
                             currentUserId = currentUserId,
                             darkTheme = darkMode,
                             chatRef = selectedChatRef,
                             chatRoom = selectedChatRoom,
                             members = selectedChatMembers,
+                            peerProfile = selectedChatRef?.peerUid?.takeIf { it.isNotBlank() }?.let { liveProfiles[it] },
                             messagesState = selectedChatMessages,
                             searchedUser = searchedUser,
                             isSearchingUser = usernameSearchLoading,
@@ -540,7 +660,13 @@ fun BaatCheetApp(
                                 val cid = selectedChatRef?.chatId ?: selectedChatRoom?.id ?: return@ChatRoomScreen
                                 val ctitle = selectedChatRef?.title ?: selectedChatRoom?.title ?: "Encrypted Call"
                                 viewModel.startCall(cid, ctitle, type, participants) {}
-                            }
+                            },
+                            onViewProfilePhoto = { preview -> viewingProfilePhoto = preview },
+                            peerStatuses = peerStatuses,
+                            onLoadStatusImage = { st -> viewModel.loadStatusImage(st) },
+                            onMarkStatusViewed = { id -> viewModel.markStatusViewed(id) },
+                            onDeleteStatus = { id -> viewModel.deleteStatus(id) },
+                            onFetchLatestProfile = { uid -> viewModel.fetchLatestPublicProfile(uid) }
                         )
                     }
 
@@ -555,7 +681,9 @@ fun BaatCheetApp(
                             onPostImageStatus = { caption, bytes -> viewModel.postImageStatus(caption, bytes) },
                             onLoadStatusImage = { st -> viewModel.loadStatusImage(st) },
                             onMarkViewed = { id -> viewModel.markStatusViewed(id) },
-                            onDeleteStatus = { id -> viewModel.deleteStatus(id) }
+                            onDeleteStatus = { id -> viewModel.deleteStatus(id) },
+                            onViewProfilePhoto = { preview -> viewingProfilePhoto = preview },
+                            onFetchLatestProfile = { uid -> viewModel.fetchLatestPublicProfile(uid) }
                         )
                     }
 
@@ -571,7 +699,8 @@ fun BaatCheetApp(
                             onClearUsernameSearch = { viewModel.clearUsernameSearch() },
                             onStartCall = { chatId, title, type, participants ->
                                 viewModel.startCall(chatId, title, type, participants) {}
-                            }
+                            },
+                            onViewProfilePhoto = { preview -> viewingProfilePhoto = preview }
                         )
                     }
 
@@ -599,6 +728,20 @@ fun BaatCheetApp(
                             isAppOwner = viewModel.isAppOwner,
                             onCheckForUpdate = { viewModel.checkForUpdateNow() },
                             onOpenOwnerPublishUpdate = { showOwnerPublishSheet = true },
+                            onViewProfilePhoto = { preview -> viewingProfilePhoto = preview },
+                            realtimeBackgroundEnabled = realtimeBgEnabled,
+                            onToggleRealtimeBackground = { enabled ->
+                                val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                                BackgroundAlertsPrefs.setRealtimeBackgroundEnabled(
+                                    context = context,
+                                    enabled = enabled,
+                                    canStartForeground = started
+                                )
+                            },
+                            pushRelayConfig = pushRelayConfig,
+                            isSavingPushRelay = isSavingPushRelay,
+                            onSavePushRelay = { url, enabled -> viewModel.savePushRelayConfig(url, enabled) },
+                            onTestPushRelay = { url -> viewModel.testPushRelay(url) },
                             onSignOut = {
                                 signOutFromBaatCheet(
                                     context = context,
@@ -645,9 +788,14 @@ fun BaatCheetApp(
         }
 
         // Optional Update Banner (when update is available but not forced)
-        if (optionalUpdateAvailable && activeCall == null && appUpdateConfig != null) {
+        if (optionalUpdateAvailable &&
+            activeCall == null &&
+            appUpdateConfig != null &&
+            dismissedOptionalVersionCode != appUpdateConfig!!.latestVersionCode
+        ) {
             OptionalUpdateBanner(
                 config = appUpdateConfig!!,
+                onDismiss = { dismissedOptionalVersionCode = appUpdateConfig!!.latestVersionCode },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
@@ -669,6 +817,7 @@ fun BaatCheetApp(
         if (showOwnerPublishSheet && viewModel.isAppOwner) {
             PublishAppUpdateSheet(
                 currentConfig = appUpdateConfig,
+                myUsername = publicProfile?.username.orEmpty(),
                 onDismiss = { showOwnerPublishSheet = false },
                 onPublish = { latestCode, latestName, minCode, force, notes, url ->
                     viewModel.publishAppUpdateConfig(
@@ -681,6 +830,19 @@ fun BaatCheetApp(
                         onSuccess = { showOwnerPublishSheet = false }
                     )
                 }
+            )
+        }
+        viewingProfilePhoto?.let { preview ->
+            val liveFlow = remember(preview.uid, preview.isGroup) {
+                if (preview.uid.isNotBlank() && !preview.isGroup) {
+                    viewModel.observePeerProfileLive(preview.uid)
+                } else null
+            }
+            ProfilePhotoViewerDialog(
+                preview = preview,
+                onFetchLatestProfile = { uid -> viewModel.fetchLatestPublicProfile(uid) },
+                liveProfileFlow = liveFlow,
+                onDismiss = { viewingProfilePhoto = null }
             )
         }
     }

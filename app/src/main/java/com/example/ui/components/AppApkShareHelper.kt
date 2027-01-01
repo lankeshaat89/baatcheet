@@ -7,6 +7,7 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.R
+import com.example.data.model.AppUpdateConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -15,6 +16,8 @@ import java.io.File
  * Copies the latest installed universal app APK into a private FileProvider cache folder
  * using a versioned filename (atomic write + stale cleanup) and shares it via Android's
  * native Share sheet without requesting any storage permissions.
+ * When a newer remote release is published in appConfig/version, referrals automatically
+ * include its direct download link so recipients always receive all latest features.
  */
 object AppApkShareHelper {
 
@@ -22,6 +25,12 @@ object AppApkShareHelper {
 
     fun getShareableFileName(): String =
         "BaatCheet-v${BuildConfig.VERSION_NAME}-b${BuildConfig.VERSION_CODE}.apk"
+
+    fun isRemoteUpdateNewer(updateConfig: AppUpdateConfig?): Boolean {
+        return updateConfig != null &&
+            updateConfig.latestVersionCode > BuildConfig.VERSION_CODE &&
+            updateConfig.downloadUrl.isNotBlank()
+    }
 
     fun getInstalledApkSizeBytes(context: Context): Long {
         return try {
@@ -86,7 +95,8 @@ object AppApkShareHelper {
 
     suspend fun shareApk(
         context: Context,
-        username: String
+        username: String,
+        updateConfig: AppUpdateConfig? = null
     ) {
         val hasSplits = !context.applicationInfo.splitSourceDirs.isNullOrEmpty()
         val apkFile = withContext(Dispatchers.IO) { prepareShareableApk(context) }
@@ -110,7 +120,7 @@ object AppApkShareHelper {
         try {
             val authority = "${context.packageName}.fileprovider"
             val apkUri = FileProvider.getUriForFile(context, authority, apkFile)
-            val inviteText = buildInviteMessage(context, username)
+            val inviteText = buildInviteMessage(context, username, updateConfig)
             val displayName = getShareableFileName()
 
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -136,10 +146,14 @@ object AppApkShareHelper {
         }
     }
 
-    fun shareInviteText(context: Context, username: String) {
+    fun shareInviteText(
+        context: Context,
+        username: String,
+        updateConfig: AppUpdateConfig? = null
+    ) {
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, buildInviteMessage(context, username))
+            putExtra(Intent.EXTRA_TEXT, buildInviteMessage(context, username, updateConfig))
         }
         val chooser = Intent.createChooser(sendIntent, "Refer BaatCheet").apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -147,12 +161,27 @@ object AppApkShareHelper {
         context.startActivity(chooser)
     }
 
-    fun buildInviteMessage(context: Context, username: String): String {
+    fun buildInviteMessage(
+        context: Context,
+        username: String,
+        updateConfig: AppUpdateConfig? = null
+    ): String {
         val clean = username.trim().removePrefix("@")
-        return if (clean.isNotBlank()) {
-            context.getString(R.string.invite_share_text, clean)
+        val targetVersion = if (updateConfig != null && updateConfig.latestVersionCode > BuildConfig.VERSION_CODE) {
+            updateConfig.latestVersionName.ifBlank { BuildConfig.VERSION_NAME }
         } else {
-            context.getString(R.string.invite_share_text_no_handle)
+            BuildConfig.VERSION_NAME
+        }
+        val base = if (clean.isNotBlank()) {
+            context.getString(R.string.invite_share_text, targetVersion, clean)
+        } else {
+            context.getString(R.string.invite_share_text_no_handle, targetVersion)
+        }
+        val downloadUrl = updateConfig?.downloadUrl?.trim().orEmpty()
+        return if (downloadUrl.startsWith("https://")) {
+            "$base\n\nDownload latest APK (v$targetVersion): $downloadUrl"
+        } else {
+            base
         }
     }
 }

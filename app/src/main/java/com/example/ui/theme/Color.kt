@@ -18,6 +18,8 @@ val DividerDark = Color(0xFF222D34)
 // Semantic messaging accents
 val ReadTickBlue = Color(0xFF53BDEB)
 val ReadTickBlueLight = Color(0xFF0284C7)
+val StatusRingBlue = Color(0xFF1D9BF0)
+val StatusRingBlueBright = Color(0xFF38BDF8)
 val LockAmber = Color(0xFFF5C451)
 val LockAmberContainer = Color(0xFF33280D)
 val CallRed = Color(0xFFF15C6D)

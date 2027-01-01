@@ -83,6 +83,8 @@ import com.example.data.model.StatusViewer
 import com.example.data.model.UiState
 import android.widget.Toast
 import com.example.ui.components.MAX_ORIGINAL_MEDIA_BYTES
+import com.example.ui.components.ProfilePhotoPreview
+import com.example.ui.components.ProfilePhotoViewerDialog
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.decodeFullQualityBitmapSafe
 import com.example.ui.components.formatByteSize
@@ -116,7 +118,9 @@ fun StatusTab(
     onPostImageStatus: (caption: String, imageBytes: ByteArray) -> Unit,
     onLoadStatusImage: suspend (StatusUpdate) -> ByteArray? = { null },
     onMarkViewed: (String) -> Unit,
-    onDeleteStatus: (String) -> Unit
+    onDeleteStatus: (String) -> Unit,
+    onViewProfilePhoto: (ProfilePhotoPreview) -> Unit = {},
+    onFetchLatestProfile: (suspend (String) -> PublicProfile?)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -244,7 +248,21 @@ fun StatusTab(
                                 .testTag("my_status_row"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(modifier = Modifier.size(56.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        onViewProfilePhoto(
+                                            ProfilePhotoPreview(
+                                                name = myProfile?.displayName ?: "Me",
+                                                photoUrl = myProfile?.photoUrl.orEmpty(),
+                                                uid = myProfile?.uid ?: currentUserId,
+                                                subtitle = myProfile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                            )
+                                        )
+                                    }
+                            ) {
                                 UserAvatar(
                                     name = myProfile?.displayName ?: "Me",
                                     photoUrl = myProfile?.photoUrl.orEmpty(),
@@ -299,7 +317,16 @@ fun StatusTab(
                                     onObserveStatusViewers(st.id)
                                     viewersSheetStatus = st
                                 },
-                                onDelete = { onDeleteStatus(st.id) }
+                                onDelete = { onDeleteStatus(st.id) },
+                                onAvatarClick = {
+                                    onViewProfilePhoto(
+                                        ProfilePhotoPreview(
+                                            name = st.authorName,
+                                            photoUrl = st.authorPhotoUrl,
+                                            uid = st.authorUid
+                                        )
+                                    )
+                                }
                             )
                         }
                     }
@@ -354,7 +381,16 @@ fun StatusTab(
                                     viewingStatus = st
                                 },
                                 onViewersClick = {},
-                                onDelete = {}
+                                onDelete = {},
+                                onAvatarClick = {
+                                    onViewProfilePhoto(
+                                        ProfilePhotoPreview(
+                                            name = st.authorName,
+                                            photoUrl = st.authorPhotoUrl,
+                                            uid = st.authorUid
+                                        )
+                                    )
+                                }
                             )
                         }
                     }
@@ -458,7 +494,8 @@ fun StatusTab(
             onDelete = {
                 onDeleteStatus(st.id)
                 viewingStatus = null
-            }
+            },
+            onFetchLatestProfile = onFetchLatestProfile
         )
     }
 
@@ -567,11 +604,26 @@ fun StatusTab(
                                         .testTag("status_viewer_row_${viewer.uid}"),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    UserAvatar(
-                                        name = viewer.displayName,
-                                        photoUrl = viewer.photoUrl,
-                                        size = 44.dp
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                onViewProfilePhoto(
+                                                    ProfilePhotoPreview(
+                                                        name = viewer.displayName,
+                                                        photoUrl = viewer.photoUrl,
+                                                        uid = viewer.uid,
+                                                        subtitle = "Viewed ${formatViewedDateTime(viewer.viewedAt)}"
+                                                    )
+                                                )
+                                            }
+                                    ) {
+                                        UserAvatar(
+                                            name = viewer.displayName,
+                                            photoUrl = viewer.photoUrl,
+                                            size = 44.dp
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
@@ -602,7 +654,8 @@ private fun StatusListRow(
     isMine: Boolean,
     onClick: () -> Unit,
     onViewersClick: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onAvatarClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -611,12 +664,18 @@ private fun StatusListRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        UserAvatar(
-            name = status.authorName,
-            photoUrl = status.authorPhotoUrl,
-            size = 48.dp,
-            statusRing = true
-        )
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onAvatarClick)
+        ) {
+            UserAvatar(
+                name = status.authorName,
+                photoUrl = status.authorPhotoUrl,
+                size = 48.dp,
+                statusRing = true
+            )
+        }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -625,7 +684,11 @@ private fun StatusListRow(
                 maxLines = 1
             )
             Text(
-                text = "${formatChatTime(status.createdAt)} • ${status.viewerCount} views",
+                text = if (isMine) {
+                    "${formatChatTime(status.createdAt)} • ${status.viewerCount} views"
+                } else {
+                    formatChatTime(status.createdAt)
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -670,17 +733,20 @@ private fun StatusListRow(
 }
 
 @Composable
-private fun StatusViewerDialog(
+fun StatusViewerDialog(
     status: StatusUpdate,
     isMine: Boolean,
     paused: Boolean,
     onLoadStatusImage: suspend (StatusUpdate) -> ByteArray?,
     onOpenViewers: () -> Unit,
     onDismiss: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onFetchLatestProfile: (suspend (String) -> PublicProfile?)? = null,
+    onFinished: (() -> Unit)? = null
 ) {
-    var progress by remember { mutableFloatStateOf(0f) }
+    var progress by remember(status.id) { mutableFloatStateOf(0f) }
     var loadedBytes by remember(status.id) { mutableStateOf<ByteArray?>(null) }
+    var authorPhotoPreview by remember(status.id) { mutableStateOf<ProfilePhotoPreview?>(null) }
     var isLoadingFullImage by remember(status.id) {
         mutableStateOf(status.contentType == "IMAGE" && status.imageData.isBlank() && status.imageChunkCount > 0L)
     }
@@ -699,19 +765,25 @@ private fun StatusViewerDialog(
         }
     }
 
-    LaunchedEffect(status.id, isLoadingFullImage, paused) {
-        if (isLoadingFullImage || paused) return@LaunchedEffect
+    LaunchedEffect(status.id, isLoadingFullImage, paused, authorPhotoPreview) {
+        if (isLoadingFullImage || paused || authorPhotoPreview != null) return@LaunchedEffect
         val steps = 60
         val startStep = (progress * steps).toInt().coerceIn(0, steps)
         for (i in (startStep + 1)..steps) {
             delay(85L)
             progress = i.toFloat() / steps
         }
-        onDismiss()
+        (onFinished ?: onDismiss)()
     }
 
-    val decodedImage = remember(loadedBytes) {
-        loadedBytes?.let { bytes -> decodeFullQualityBitmapSafe(bytes)?.asImageBitmap() }
+    val decodedImage by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = loadedBytes
+    ) {
+        val bytes = loadedBytes ?: return@produceState
+        value = withContext(Dispatchers.Default) {
+            decodeFullQualityBitmapSafe(bytes)?.asImageBitmap()
+        }
     }
 
     Dialog(
@@ -725,9 +797,10 @@ private fun StatusViewerDialog(
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .clickable { onDismiss() }
         ) {
-            if (decodedImage != null) {
+            val statusImg = decodedImage
+            if (statusImg != null) {
                 Image(
-                    bitmap = decodedImage,
+                    bitmap = statusImg,
                     contentDescription = "Full quality status photo",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
@@ -737,16 +810,16 @@ private fun StatusViewerDialog(
                     modifier = Modifier.align(Alignment.Center),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    CircularProgressIndicator(color = Color.White)
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(38.dp)
+                    )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = if (status.imageByteSize > 0L) {
-                            "Loading full quality (${formatByteSize(status.imageByteSize)})..."
-                        } else {
-                            "Loading full quality photo..."
-                        },
-                        color = Color.White.copy(alpha = 0.85f),
-                        style = MaterialTheme.typography.bodySmall
+                        text = "Loading...",
+                        color = Color.White.copy(alpha = 0.9f),
+                        style = MaterialTheme.typography.labelLarge
                     )
                 }
             } else {
@@ -787,7 +860,19 @@ private fun StatusViewerDialog(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    UserAvatar(name = status.authorName, photoUrl = status.authorPhotoUrl, size = 38.dp)
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                authorPhotoPreview = ProfilePhotoPreview(
+                                    name = status.authorName,
+                                    photoUrl = status.authorPhotoUrl,
+                                    uid = status.authorUid
+                                )
+                            }
+                    ) {
+                        UserAvatar(name = status.authorName, photoUrl = status.authorPhotoUrl, size = 38.dp)
+                    }
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(status.authorName, color = Color.White, style = MaterialTheme.typography.titleSmall)
@@ -808,23 +893,29 @@ private fun StatusViewerDialog(
                 }
             }
 
-            // Bottom views indicator (tappable for status author to see who viewed & exact time)
-            Surface(
-                color = Color.Black.copy(alpha = 0.45f),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 24.dp)
-                    .then(
-                        if (isMine) Modifier.clickable(onClick = onOpenViewers) else Modifier
-                    )
-                    .testTag("status_viewer_views_pill")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            authorPhotoPreview?.let { preview ->
+                ProfilePhotoViewerDialog(
+                    preview = preview,
+                    onFetchLatestProfile = onFetchLatestProfile,
+                    onDismiss = { authorPhotoPreview = null }
+                )
+            }
+
+            // Bottom views indicator — visible only to the status author
+            if (isMine) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 24.dp)
+                        .clickable(onClick = onOpenViewers)
+                        .testTag("status_viewer_views_pill")
                 ) {
-                    if (isMine) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Icon(
                             Icons.Filled.KeyboardArrowUp,
                             contentDescription = "Open viewer list",
@@ -832,14 +923,14 @@ private fun StatusViewerDialog(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
+                        Icon(Icons.Filled.Visibility, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "${status.viewerCount} views • Tap to see",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
-                    Icon(Icons.Filled.Visibility, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isMine) "${status.viewerCount} views • Tap to see" else "${status.viewerCount} views",
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelLarge
-                    )
                 }
             }
         }

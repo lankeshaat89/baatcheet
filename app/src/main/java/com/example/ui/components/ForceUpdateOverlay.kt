@@ -29,13 +29,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -49,7 +52,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -290,7 +295,8 @@ fun ForceUpdateGateScreen(
 @Composable
 fun OptionalUpdateBanner(
     config: AppUpdateConfig,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDismiss: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     Surface(
@@ -305,7 +311,7 @@ fun OptionalUpdateBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(start = 14.dp, end = if (onDismiss != null) 4.dp else 14.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
@@ -335,8 +341,22 @@ fun OptionalUpdateBanner(
                 text = "Update",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 6.dp)
             )
+            if (onDismiss != null) {
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("optional_update_dismiss_button")
+                ) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "Dismiss update banner",
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -345,6 +365,7 @@ fun OptionalUpdateBanner(
 @Composable
 fun PublishAppUpdateSheet(
     currentConfig: AppUpdateConfig?,
+    myUsername: String = "",
     onDismiss: () -> Unit,
     onPublish: (
         latestVersionCode: Int,
@@ -355,6 +376,9 @@ fun PublishAppUpdateSheet(
         downloadUrl: String
     ) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var isSharingApk by remember { mutableStateOf(false) }
     var versionCodeText by remember(currentConfig) {
         mutableStateOf(((currentConfig?.latestVersionCode ?: BuildConfig.VERSION_CODE).coerceAtLeast(BuildConfig.VERSION_CODE)).toString())
     }
@@ -508,6 +532,32 @@ fun PublishAppUpdateSheet(
                 Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Push Update Live", fontWeight = FontWeight.Bold)
+            }
+
+            OutlinedButton(
+                onClick = {
+                    if (!isSharingApk) {
+                        scope.launch {
+                            isSharingApk = true
+                            AppApkShareHelper.shareApk(context, myUsername, currentConfig)
+                            isSharingApk = false
+                        }
+                    }
+                },
+                enabled = !isSharingApk,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("publish_update_share_apk_button")
+            ) {
+                if (isSharingApk) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(if (isSharingApk) "Preparing APK..." else "Share This APK (v${BuildConfig.VERSION_NAME})")
             }
         }
     }

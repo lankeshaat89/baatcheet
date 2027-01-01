@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.CallLog
 import com.example.data.model.PublicProfile
 import com.example.data.model.UiState
+import com.example.ui.components.ProfilePhotoPreview
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatChatTime
 import com.example.ui.components.formatDuration
@@ -69,7 +70,8 @@ fun CallsTab(
     searchUserError: String?,
     onSearchUsername: (String) -> Unit,
     onClearUsernameSearch: () -> Unit,
-    onStartCall: (chatId: String, chatTitle: String, callType: String, participants: List<String>) -> Unit
+    onStartCall: (chatId: String, chatTitle: String, callType: String, participants: List<String>) -> Unit,
+    onViewProfilePhoto: (ProfilePhotoPreview) -> Unit = {}
 ) {
     var showDialDialog by remember { mutableStateOf(false) }
 
@@ -168,6 +170,20 @@ fun CallsTab(
                                         call.callType,
                                         call.participantUids
                                     )
+                                },
+                                onAvatarClick = {
+                                    val peerUid = if (call.callerUid == currentUserId) {
+                                        call.participantUids.firstOrNull { it != currentUserId }.orEmpty()
+                                    } else {
+                                        call.callerUid
+                                    }
+                                    onViewProfilePhoto(
+                                        ProfilePhotoPreview(
+                                            name = call.chatTitle,
+                                            photoUrl = if (call.callerUid == currentUserId) "" else call.callerPhotoUrl,
+                                            uid = peerUid
+                                        )
+                                    )
                                 }
                             )
                             HorizontalDivider(
@@ -227,7 +243,22 @@ fun CallsTab(
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                UserAvatar(name = contact.displayName, photoUrl = contact.photoUrl, size = 36.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            onViewProfilePhoto(
+                                                ProfilePhotoPreview(
+                                                    name = contact.displayName,
+                                                    photoUrl = contact.photoUrl,
+                                                    uid = contact.uid,
+                                                    subtitle = contact.username.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                                )
+                                            )
+                                        }
+                                ) {
+                                    UserAvatar(name = contact.displayName, photoUrl = contact.photoUrl, size = 36.dp)
+                                }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(contact.displayName, style = MaterialTheme.typography.bodyMedium)
@@ -264,7 +295,22 @@ fun CallsTab(
                                     .padding(vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                UserAvatar(name = contact.displayName, photoUrl = contact.photoUrl, size = 36.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            onViewProfilePhoto(
+                                                ProfilePhotoPreview(
+                                                    name = contact.displayName,
+                                                    photoUrl = contact.photoUrl,
+                                                    uid = contact.uid,
+                                                    subtitle = contact.username.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+                                                )
+                                            )
+                                        }
+                                ) {
+                                    UserAvatar(name = contact.displayName, photoUrl = contact.photoUrl, size = 36.dp)
+                                }
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(contact.displayName, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                                 IconButton(
@@ -315,7 +361,8 @@ fun CallsTab(
 private fun CallHistoryRow(
     call: CallLog,
     currentUserId: String,
-    onCallBack: () -> Unit
+    onCallBack: () -> Unit,
+    onAvatarClick: () -> Unit
 ) {
     val isOutgoing = call.callerUid == currentUserId
     val isMissed = call.status == "MISSED" || call.status == "DECLINED"
@@ -329,7 +376,13 @@ private fun CallHistoryRow(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        UserAvatar(name = call.chatTitle, photoUrl = call.callerPhotoUrl, size = 48.dp)
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onAvatarClick)
+        ) {
+            UserAvatar(name = call.chatTitle, photoUrl = if (isOutgoing) "" else call.callerPhotoUrl, size = 48.dp)
+        }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
