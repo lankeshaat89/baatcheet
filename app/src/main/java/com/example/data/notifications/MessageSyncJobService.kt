@@ -17,91 +17,44 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Source
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Shared preference & state coordinator for BaatCheet's two background alert modes:
+ * Shared notification state coordinator for BaatCheet.
  *
- * 1. Battery Saver / Private Mode (DEFAULT):
- *    - NO foreground service runs when the app is closed (zero "Active app" / background indicator).
- *    - Uses Android's lightweight JobScheduler (periodic ~15 min check) to notify about new messages.
- *
- * 2. Real-time Calls & Messages Mode (OPT-IN):
- *    - Keeps BaatCheetNotifyService (remoteMessaging) active when closed so incoming calls ring
- *      immediately and messages arrive instantaneously.
- *    - Never accesses microphone, camera, or location unless inside an active call.
+ * Instant closed-app notifications are ALWAYS ON automatically via Firebase Cloud Messaging
+ * (BaatCheetMessagingService), with Android's invisible JobScheduler (MessageSyncJobService)
+ * scheduled automatically as a silent backup whenever signed in.
  */
 object BackgroundAlertsPrefs {
     private const val PREFS_NAME = "baatcheet_bg_alerts"
-    private const val KEY_REALTIME_BG_ENABLED = "realtime_background_enabled"
     private const val KEY_INIT_PREFIX = "unread_init_"
     private const val KEY_UNREAD_PREFIX = "unread_"
     private const val KEY_ALERTED_CALL_PREFIX = "alerted_call_"
 
-    private val _realtimeEnabledFlow = MutableStateFlow(false)
-    val realtimeEnabledFlow: StateFlow<Boolean> = _realtimeEnabledFlow.asStateFlow()
-
-    @Volatile
-    private var loaded = false
-
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun isRealtimeBackgroundEnabled(context: Context): Boolean {
-        val enabled = prefs(context).getBoolean(KEY_REALTIME_BG_ENABLED, false)
-        if (!loaded || _realtimeEnabledFlow.value != enabled) {
-            _realtimeEnabledFlow.value = enabled
-            loaded = true
-        }
-        return enabled
-    }
-
-    fun setRealtimeBackgroundEnabled(
-        context: Context,
-        enabled: Boolean,
-        canStartForeground: Boolean = true
-    ) {
-        prefs(context).edit().putBoolean(KEY_REALTIME_BG_ENABLED, enabled).apply()
-        _realtimeEnabledFlow.value = enabled
-        loaded = true
-        applyCurrentMode(context, canStartForeground)
-    }
-
-    fun applyCurrentMode(context: Context, canStartForeground: Boolean) {
+    fun applyCurrentMode(context: Context) {
         val appCtx = context.applicationContext
         val signedIn = try {
             Firebase.auth.currentUser != null
         } catch (_: Exception) {
             false
         }
+        BaatCheetNotifyService.stop(appCtx)
         if (!signedIn) {
-            BaatCheetNotifyService.stop(appCtx)
             MessageSyncJobService.cancel(appCtx)
             return
         }
-
-        val realtime = isRealtimeBackgroundEnabled(appCtx)
-        if (realtime) {
-            MessageSyncJobService.cancel(appCtx)
-            if (canStartForeground) {
-                BaatCheetNotifyService.start(appCtx)
-            }
-        } else {
-            BaatCheetNotifyService.stop(appCtx)
-            MessageSyncJobService.schedule(appCtx)
-        }
+        MessageSyncJobService.schedule(appCtx)
     }
 
     fun stopAllAndReset(context: Context) {
         val appCtx = context.applicationContext
         BaatCheetNotifyService.stop(appCtx)
         MessageSyncJobService.cancel(appCtx)
-        val keepRealtimePref = prefs(appCtx).getBoolean(KEY_REALTIME_BG_ENABLED, false)
-        prefs(appCtx).edit().clear().putBoolean(KEY_REALTIME_BG_ENABLED, keepRealtimePref).apply()
-        _realtimeEnabledFlow.value = keepRealtimePref
+        prefs(appCtx).edit().clear().apply()
     }
 
     /**
@@ -186,7 +139,7 @@ class MessageSyncJobService : JobService() {
 
     override fun onStartJob(params: JobParameters?): Boolean {
         stopped = false
-        if (BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(this) || BaatCheetNotifyService.isAppForeground) {
+        if (BaatCheetNotifyService.isAppForeground) {
             return false
         }
         val uid = try {

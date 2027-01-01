@@ -310,6 +310,7 @@ object ToneLockManager {
             playGlobalToneOnce(context)
         }
         val openIntent = Intent(context, MainActivity::class.java).apply {
+            action = if (chatId.isNotBlank()) "com.example.action.OPEN_CHAT_${chatId.hashCode()}" else Intent.ACTION_MAIN
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             if (chatId.isNotBlank()) putExtra(EXTRA_OPEN_CHAT_ID, chatId)
         }

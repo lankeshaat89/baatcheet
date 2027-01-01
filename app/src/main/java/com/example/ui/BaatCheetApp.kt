@@ -212,23 +212,21 @@ fun BaatCheetApp(
 
     var startNewChatInGroupMode by remember { mutableStateOf(false) }
 
-    // Sync background alert preference and request POST_NOTIFICATIONS once on Android 13+
+    // Always keep instant notifications ON automatically via FCM + silent backup sync
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    val realtimeBgEnabled by BackgroundAlertsPrefs.realtimeEnabledFlow.collectAsStateWithLifecycle()
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
-        val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-        BackgroundAlertsPrefs.applyCurrentMode(context, canStartForeground = started)
+        BackgroundAlertsPrefs.applyCurrentMode(context)
     }
     LaunchedEffect(currentUserId) {
-        BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(context)
         androidx.compose.runtime.withFrameNanos { }
         kotlinx.coroutines.delay(450L)
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             ToneLockManager.createAllLockedChannels(context)
             BaatCheetMessagingService.syncCurrentToken(context)
         }
+        BackgroundAlertsPrefs.applyCurrentMode(context)
         val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -237,9 +235,6 @@ fun BaatCheetApp(
             if (lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
-        } else {
-            val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-            BackgroundAlertsPrefs.applyCurrentMode(context, canStartForeground = started)
         }
     }
 
@@ -249,17 +244,6 @@ fun BaatCheetApp(
         BaatCheetNotifyService.activeOpenChatId = openId
         if (!openId.isNullOrBlank()) {
             ToneLockManager.cancelChatNotification(context, openId)
-        }
-    }
-
-    // Open exact chat when tapping a background or lock-screen notification
-    LaunchedEffect(pendingOpenChatId) {
-        if (!pendingOpenChatId.isNullOrBlank()) {
-            viewModel.selectChat(pendingOpenChatId)
-            navController.navigate(ROUTE_CHAT_ROOM) {
-                launchSingleTop = true
-            }
-            onConsumedOpenChatId()
         }
     }
 
@@ -416,6 +400,29 @@ fun BaatCheetApp(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
+
+        // Open exact chat when tapping a notification (runs only AFTER profile & NavHost are ready, fixing cold-start taps)
+        LaunchedEffect(pendingOpenChatId, currentDestination?.route) {
+            val targetChatId = pendingOpenChatId
+            if (!targetChatId.isNullOrBlank() && currentDestination != null) {
+                ToneLockManager.cancelChatNotification(context, targetChatId)
+                viewModel.selectChat(targetChatId)
+                val navigated = try {
+                    if (currentDestination.route != ROUTE_CHAT_ROOM) {
+                        navController.navigate(ROUTE_CHAT_ROOM) {
+                            popUpTo(ROUTE_CHATS) { saveState = false }
+                            launchSingleTop = true
+                        }
+                    }
+                    true
+                } catch (_: IllegalArgumentException) {
+                    false
+                }
+                if (navigated) {
+                    onConsumedOpenChatId()
+                }
+            }
+        }
 
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
@@ -729,15 +736,6 @@ fun BaatCheetApp(
                             onCheckForUpdate = { viewModel.checkForUpdateNow() },
                             onOpenOwnerPublishUpdate = { showOwnerPublishSheet = true },
                             onViewProfilePhoto = { preview -> viewingProfilePhoto = preview },
-                            realtimeBackgroundEnabled = realtimeBgEnabled,
-                            onToggleRealtimeBackground = { enabled ->
-                                val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-                                BackgroundAlertsPrefs.setRealtimeBackgroundEnabled(
-                                    context = context,
-                                    enabled = enabled,
-                                    canStartForeground = started
-                                )
-                            },
                             pushRelayConfig = pushRelayConfig,
                             isSavingPushRelay = isSavingPushRelay,
                             onSavePushRelay = { url, enabled -> viewModel.savePushRelayConfig(url, enabled) },

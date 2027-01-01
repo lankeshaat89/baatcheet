@@ -48,55 +48,12 @@ class BaatCheetNotifyService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_DISABLE_BG_MODE -> {
-                detachListeners()
-                ToneLockManager.stopCallRingtone()
-                BackgroundAlertsPrefs.setRealtimeBackgroundEnabled(this, enabled = false, canStartForeground = false)
-                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_STOP -> {
-                detachListeners()
-                ToneLockManager.stopCallRingtone()
-                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-                stopSelf()
-                return START_NOT_STICKY
-            }
-        }
-
-        // Respect user privacy toggle strictly: never run unless opted in
-        if (!BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(this)) {
-            detachListeners()
-            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-            stopSelf()
-            MessageSyncJobService.schedule(this)
-            return START_NOT_STICKY
-        }
-
-        val promoted = promoteToForeground()
-        val user = try {
-            Firebase.auth.currentUser
-        } catch (e: Exception) {
-            Log.w(TAG, "Firebase auth unavailable in notify service: ${e.message}")
-            null
-        }
-        if (user == null || user.uid.isBlank() || !promoted) {
-            if (promoted) {
-                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-            }
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val uid = user.uid
-        mainHandler.post {
-            if (!serviceDestroyed && BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(this)) {
-                attachListenersIfNeeded(uid)
-            }
-        }
-        return START_STICKY
+        detachListeners()
+        ToneLockManager.stopCallRingtone()
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        MessageSyncJobService.schedule(this)
+        stopSelf()
+        return START_NOT_STICKY
     }
 
     private fun promoteToForeground(): Boolean {
@@ -254,19 +211,7 @@ class BaatCheetNotifyService : Service() {
         var activeOpenChatId: String? = null
 
         fun start(context: Context) {
-            if (!BackgroundAlertsPrefs.isRealtimeBackgroundEnabled(context)) return
-            val signedIn = try {
-                Firebase.auth.currentUser != null
-            } catch (_: Exception) {
-                false
-            }
-            if (!signedIn) return
-            val intent = Intent(context.applicationContext, BaatCheetNotifyService::class.java)
-            try {
-                ContextCompat.startForegroundService(context.applicationContext, intent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to start BaatCheetNotifyService: ${e.message}")
-            }
+            stop(context)
         }
 
         fun stop(context: Context) {

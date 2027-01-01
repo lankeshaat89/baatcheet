@@ -69,9 +69,12 @@ class MainActivity : ComponentActivity() {
     private fun handleLaunchIntent(intent: Intent?) {
         if (intent == null) return
         val chatId = intent.getStringExtra(ToneLockManager.EXTRA_OPEN_CHAT_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: intent.getStringExtra("chatId")?.takeIf { it.isNotBlank() }
         if (!chatId.isNullOrBlank()) {
             pendingOpenChatId.value = chatId
             intent.removeExtra(ToneLockManager.EXTRA_OPEN_CHAT_ID)
+            intent.removeExtra("chatId")
         }
         val isIncomingCall = intent.getBooleanExtra(ToneLockManager.EXTRA_IS_INCOMING_CALL, false)
         if (isIncomingCall) {

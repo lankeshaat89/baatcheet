@@ -129,8 +129,6 @@ fun SettingsTab(
     onCheckForUpdate: () -> Unit = {},
     onOpenOwnerPublishUpdate: () -> Unit = {},
     onViewProfilePhoto: (ProfilePhotoPreview) -> Unit = {},
-    realtimeBackgroundEnabled: Boolean = false,
-    onToggleRealtimeBackground: (Boolean) -> Unit = {},
     pushRelayConfig: PushRelayConfig = PushRelayConfig(),
     isSavingPushRelay: Boolean = false,
     onSavePushRelay: (url: String, enabled: Boolean) -> Unit = { _, _ -> },
@@ -595,163 +593,72 @@ fun SettingsTab(
                 }
             }
 
-            // Background Alerts & Privacy Control Card
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("background_alerts_card")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+            // Owner-only Push Relay server configuration (instant alerts are always ON automatically)
+            if (isAppOwner) {
+                item {
+                    var workerUrlInput by remember(pushRelayConfig.workerUrl) {
+                        mutableStateOf(pushRelayConfig.workerUrl)
+                    }
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("owner_push_relay_card")
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.NotificationsActive,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.NotificationsActive,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Background Alerts",
+                                        text = "Push Relay Server (Owner)",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold
                                     )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Surface(
-                                        color = if (realtimeBackgroundEnabled) {
-                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                        } else {
-                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                                        },
-                                        shape = RoundedCornerShape(8.dp)
+                                    Text(
+                                        text = "Instant alerts are always ON for all users",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            if (pushRelayConfig.workerUrl.startsWith("https://")) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = if (realtimeBackgroundEnabled) "Real-time" else "Private Mode",
+                                            text = "Instant Push Relay active",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (realtimeBackgroundEnabled) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            fontWeight = FontWeight.SemiBold
                                         )
                                     }
                                 }
-                                Text(
-                                    text = "Instant calls & messages when closed",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
                             }
-                            Switch(
-                                checked = realtimeBackgroundEnabled,
-                                onCheckedChange = onToggleRealtimeBackground,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                                    checkedTrackColor = MaterialTheme.colorScheme.primary
-                                ),
-                                modifier = Modifier.testTag("realtime_bg_alerts_switch")
-                            )
-                        }
-
-                        Surface(
-                            color = MaterialTheme.colorScheme.background.copy(alpha = 0.4f),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = if (realtimeBackgroundEnabled) {
-                                    "Keeps a lightweight listener active when closed so calls ring immediately and messages arrive right away. Never uses mic, camera, or location unless you're in a call. Tap 'Turn off' on the notification anytime."
-                                } else {
-                                    "App stops completely when closed — no background 'Active app' indicator. Checks for new messages quietly every ~15 min. Live calls ring when the app is open (or turn this ON for instant calls)."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(12.dp)
-                            )
-                        }
-
-                        TextButton(
-                            onClick = {
-                                try {
-                                    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                        }
-                                    } else {
-                                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                            data = Uri.parse("package:${context.packageName}")
-                                        }
-                                    }
-                                    context.startActivity(intent)
-                                } catch (_: Exception) {
-                                }
-                            },
-                            modifier = Modifier.testTag("system_notif_settings_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.NotificationsActive,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("System notification settings")
-                        }
-
-                        if (pushRelayConfig.enabled && pushRelayConfig.workerUrl.startsWith("https://")) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.CheckCircle,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "Instant Push Relay active (0% background running)",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-                        }
-
-                        if (isAppOwner) {
-                            var workerUrlInput by remember(pushRelayConfig.workerUrl) {
-                                mutableStateOf(pushRelayConfig.workerUrl)
-                            }
-                            var relayEnabledInput by remember(pushRelayConfig.enabled) {
-                                mutableStateOf(pushRelayConfig.enabled)
-                            }
-
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            Text(
-                                text = "Owner Setup: Cloudflare Push Relay (Free)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "Paste your deployed Cloudflare Worker HTTPS URL below to turn on instant closed-app notifications for all users (no rebuild needed).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                             OutlinedTextField(
                                 value = workerUrlInput,
                                 onValueChange = { workerUrlInput = it },
@@ -761,22 +668,6 @@ fun SettingsTab(
                                     .fillMaxWidth()
                                     .testTag("push_relay_url_input")
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "Enable Push Relay for all users",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Switch(
-                                    checked = relayEnabledInput,
-                                    onCheckedChange = { relayEnabledInput = it },
-                                    modifier = Modifier.testTag("push_relay_enable_switch")
-                                )
-                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -793,8 +684,8 @@ fun SettingsTab(
                                     Text("Test")
                                 }
                                 Button(
-                                    onClick = { onSavePushRelay(workerUrlInput, relayEnabledInput) },
-                                    enabled = !isSavingPushRelay,
+                                    onClick = { onSavePushRelay(workerUrlInput, true) },
+                                    enabled = !isSavingPushRelay && workerUrlInput.trim().startsWith("https://"),
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier
                                         .weight(1f)

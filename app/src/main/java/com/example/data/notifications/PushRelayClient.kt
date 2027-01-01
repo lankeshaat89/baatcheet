@@ -26,18 +26,25 @@ import java.net.URL
  */
 object PushRelayClient {
     private const val TAG = "PushRelayClient"
+    const val DEFAULT_WORKER_URL = "https://lingering-math-47fd.lankeshaat89.workers.dev"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
-    private var activeWorkerUrl: String = ""
+    private var activeWorkerUrl: String = DEFAULT_WORKER_URL
 
     @Volatile
-    private var relayEnabled: Boolean = false
+    private var relayEnabled: Boolean = true
 
     fun updateConfig(workerUrl: String, enabled: Boolean) {
         val normalized = normalizeUrl(workerUrl)
-        activeWorkerUrl = normalized
-        relayEnabled = enabled && normalized.isNotEmpty()
+        if (normalized.isEmpty()) {
+            // Fall back to the built-in live Worker URL when Firestore /appConfig/push is not yet saved
+            activeWorkerUrl = DEFAULT_WORKER_URL
+            relayEnabled = true
+        } else {
+            activeWorkerUrl = normalized
+            relayEnabled = enabled
+        }
     }
 
     fun isConfigured(): Boolean = relayEnabled && activeWorkerUrl.startsWith("https://")

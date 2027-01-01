@@ -2405,10 +2405,15 @@ class BaatCheetRepository(
                     if (!snap.exists()) {
                         PushRelayConfig()
                     } else {
-                        PushRelayConfig(
-                            workerUrl = snap.getString("workerUrl").orEmpty().trim(),
-                            enabled = snap.getBoolean("enabled") ?: false
-                        )
+                        val url = snap.getString("workerUrl").orEmpty().trim()
+                        if (url.isBlank()) {
+                            PushRelayConfig()
+                        } else {
+                            PushRelayConfig(
+                                workerUrl = url,
+                                enabled = snap.getBoolean("enabled") ?: true
+                            )
+                        }
                     }
                 }
                 .catch { error ->
@@ -2553,6 +2558,6 @@ class BaatCheetRepository(
 }
 
 data class PushRelayConfig(
-    val workerUrl: String = "",
-    val enabled: Boolean = false
+    val workerUrl: String = PushRelayClient.DEFAULT_WORKER_URL,
+    val enabled: Boolean = true
 )

@@ -7,6 +7,7 @@ import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Build
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -120,12 +121,16 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.R
@@ -344,6 +349,23 @@ fun ChatRoomScreen(
         }
     }
 
+    // Strictly block screenshots & screen recording on Activity window whenever a view-once message is open
+    val isViewingSecureViewOnce = viewOnceViewerTarget != null || (mediaViewerTarget?.message?.viewOnce == true)
+    DisposableEffect(context, isViewingSecureViewOnce) {
+        val window = context.findActivity()?.window
+        if (isViewingSecureViewOnce && window != null) {
+            val hadSecure = (window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            onDispose {
+                if (!hadSecure) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        } else {
+            onDispose { }
+        }
+    }
+
     val typingMember = remember(members, currentUserId) {
         members.firstOrNull { it.uid != currentUserId && it.typing }
     }
@@ -542,9 +564,12 @@ fun ChatRoomScreen(
         onTypingChanged(draft.isNotBlank())
     }
 
-    var initialScrollDone by remember(chatRef?.chatId) { mutableStateOf(false) }
-    LaunchedEffect((messagesState as? UiState.Success)?.data?.size, chatRef?.chatId) {
-        val count = (messagesState as? UiState.Success)?.data?.size ?: 0
+    val activeChatKey = chatRef?.chatId ?: chatRoom?.id
+    val loadedMessages = (messagesState as? UiState.Success)?.data
+    val latestMsgId = loadedMessages?.lastOrNull()?.message?.id
+    var initialScrollDone by remember(activeChatKey) { mutableStateOf(false) }
+    LaunchedEffect(latestMsgId, loadedMessages?.size, activeChatKey) {
+        val count = loadedMessages?.size ?: 0
         if (count > 0) {
             if (!initialScrollDone) {
                 listState.scrollToItem(count - 1)
@@ -1689,9 +1714,16 @@ fun ChatRoomScreen(
         }
         AlertDialog(
             onDismissRequest = dismissAndDelete,
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             icon = { Icon(Icons.Filled.LooksOne, contentDescription = null, tint = LockAmber) },
             title = { Text("View-Once Message") },
             text = {
+                val dialogView = LocalView.current
+                DisposableEffect(dialogView) {
+                    val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+                    dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    onDispose { }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Surface(
                         color = LockAmber.copy(alpha = 0.16f),
@@ -1699,7 +1731,7 @@ fun ChatRoomScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Closing this will permanently delete it. Taking a screenshot notifies the chat.",
+                            text = "Closing this will permanently delete it. Screenshots & screen recording are blocked.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.padding(10.dp)
@@ -1832,6 +1864,7 @@ fun ChatRoomScreen(
                     cacheKey = target.message.id,
                     caption = target.plainText,
                     senderName = target.message.senderName,
+                    blockScreenshots = target.message.viewOnce,
                     onDismiss = { mediaViewerTarget = null }
                 )
             } else {
@@ -1839,6 +1872,7 @@ fun ChatRoomScreen(
                     photoBytes = bytes,
                     caption = target.plainText,
                     senderName = target.message.senderName,
+                    blockScreenshots = target.message.viewOnce,
                     onDismiss = { mediaViewerTarget = null }
                 )
             }
